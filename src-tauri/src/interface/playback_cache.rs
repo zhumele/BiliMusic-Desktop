@@ -2,8 +2,11 @@ use crate::infrastructure::{
     database::{Database, account_session},
     repositories::library::{LibraryRepository, TrackRecord},
 };
-use crate::infrastructure::{media_proxy::MediaProxy, playback_cache::CacheStatus};
-use tauri::State;
+use crate::infrastructure::{
+    media_proxy::MediaProxy,
+    playback_cache::{CacheStatus, PlaybackCache},
+};
+use tauri::{AppHandle, Manager, Runtime, State};
 
 #[tauri::command]
 pub async fn offline_playable_tracks(
@@ -67,19 +70,38 @@ pub async fn playback_cache_status(proxy: State<'_, MediaProxy>) -> Result<Cache
         .map_err(|_| "无法读取播放缓存".to_owned())?
 }
 #[tauri::command]
-pub async fn playback_cache_limit(
+pub async fn playback_cache_limit<R: Runtime>(
+    app: AppHandle<R>,
     proxy: State<'_, MediaProxy>,
     megabytes: u64,
 ) -> Result<CacheStatus, String> {
     let cache = proxy.cache()?.clone();
-    tauri::async_runtime::spawn_blocking(move || cache.set_limit(megabytes))
-        .await
-        .map_err(|_| "无法保存播放缓存设置".to_owned())?
+    tauri::async_runtime::spawn_blocking(move || {
+        mutate_cache(&app, &cache, |cache| cache.set_limit(megabytes))
+    })
+    .await
+    .map_err(|_| "无法保存播放缓存设置".to_owned())?
 }
 #[tauri::command]
-pub async fn playback_cache_clear(proxy: State<'_, MediaProxy>) -> Result<CacheStatus, String> {
+pub async fn playback_cache_clear<R: Runtime>(
+    app: AppHandle<R>,
+    proxy: State<'_, MediaProxy>,
+) -> Result<CacheStatus, String> {
     let cache = proxy.cache()?.clone();
-    tauri::async_runtime::spawn_blocking(move || cache.clear())
+    tauri::async_runtime::spawn_blocking(move || mutate_cache(&app, &cache, PlaybackCache::clear))
         .await
         .map_err(|_| "无法清理播放缓存".to_owned())?
+}
+
+fn mutate_cache<R: Runtime>(
+    app: &AppHandle<R>,
+    cache: &PlaybackCache,
+    change: impl FnOnce(&PlaybackCache) -> Result<CacheStatus, String>,
+) -> Result<CacheStatus, String> {
+    let result = change(cache);
+    let database = app.state::<Database>();
+    if let Ok(c) = database.0.lock() {
+        let _ = crate::infrastructure::offline_subtitles::prune(&c, Some(cache));
+    }
+    result
 }

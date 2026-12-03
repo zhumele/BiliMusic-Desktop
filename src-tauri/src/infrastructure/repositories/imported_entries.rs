@@ -82,6 +82,12 @@ pub fn deterministic_id(playlist: &str, order: usize) -> String {
 fn valid_playlist(id: &str) -> bool {
     id.starts_with("import:") && id.len() <= 100 && !id.contains(['|', '\n', '\r'])
 }
+fn valid_import_source(source: &str) -> bool {
+    matches!(
+        source,
+        "text" | "netease" | "qq" | "kugou" | "kuwo" | "migu" | "spotify"
+    )
+}
 fn valid_song(s: &Song) -> bool {
     !s.source_id.is_empty()
         && s.source_id.len() <= 2000
@@ -135,6 +141,63 @@ pub fn validate(key: &str, reg: &Register) -> Result<(), String> {
     }
     Ok(())
 }
+pub(crate) fn validate_backup_entry(key: &str, entry: &Value) -> Result<(), String> {
+    if entry.deleted {
+        return Err("备份的导入条目无效".into());
+    }
+    let dot = Dot {
+        actor: uuid::Uuid::nil().to_string(),
+        seq: 1,
+    };
+    let mut register = Register::default();
+    register.seen.insert(&dot);
+    register.values.push(Candidate {
+        dot,
+        cell: Cell::Value(serde_json::to_value(entry).map_err(err)?),
+    });
+    validate(key, &register)
+}
+
+pub(crate) fn restore_backup(
+    c: &Connection,
+    mut incoming: BTreeMap<String, Value>,
+    overwrite: bool,
+) -> Result<(), String> {
+    let mut changed = false;
+    for (key, register) in registers(c, false)? {
+        let old = selected(&register);
+        let new = incoming.remove(&key);
+        if overwrite && (old.is_some() || new.is_some()) {
+            let playlist = new
+                .as_ref()
+                .or(old.as_ref())
+                .expect("matched entry")
+                .playlist_id
+                .clone();
+            let cell = new
+                .map(|entry| serde_json::to_value(entry).map(Cell::Value).map_err(err))
+                .transpose()?
+                .unwrap_or(Cell::Missing);
+            assign(c, &key, &playlist, &register, cell)?;
+            changed = true;
+        }
+    }
+    for (key, entry) in incoming {
+        assign(
+            c,
+            &key,
+            &entry.playlist_id,
+            &Register::default(),
+            Cell::Value(serde_json::to_value(&entry).map_err(err)?),
+        )?;
+        changed = true;
+    }
+    if changed {
+        project(c)?;
+    }
+    Ok(())
+}
+
 pub fn read(c: &Connection, key: &str) -> Result<Register, String> {
     let raw: Option<String> = c
         .query_row(
@@ -422,10 +485,7 @@ pub fn seed(
         || name.chars().count() > 80
         || rows.is_empty()
         || rows.len() > 5000
-        || !matches!(
-            source,
-            "text" | "netease" | "qq" | "kugou" | "kuwo" | "migu"
-        )
+        || !valid_import_source(source)
         || rows.iter().any(|r| r.order >= 5000 || !valid_song(&r.song))
         || rows.iter().map(|r| r.order).collect::<BTreeSet<_>>().len() != rows.len()
     {
@@ -563,10 +623,7 @@ pub fn migrate_archive(c: &Connection, playlist: &str) -> Result<(), String> {
     };
     let value: serde_json::Value = serde_json::from_str(&archive).map_err(err)?;
     let source = value["source"].as_str().unwrap_or("");
-    if !matches!(
-        source,
-        "text" | "qq" | "netease" | "kugou" | "kuwo" | "migu"
-    ) {
+    if !valid_import_source(source) {
         return Ok(());
     }
     let Some(rows) = value["rows"].as_array().filter(|r| r.len() <= 5000) else {
@@ -704,7 +761,14 @@ pub fn project(c: &Connection) -> Result<(), String> {
             }
         }
     }
-    c.execute("DELETE FROM playlist_items WHERE EXISTS(SELECT 1 FROM imported_entry_owned o WHERE o.playlist_id=playlist_items.playlist_id AND o.track_id=playlist_items.track_id)",[]).map_err(err)?;
+    let candidates = super::track_cleanup::track_ids(
+        c,
+        "DELETE FROM playlist_items WHERE EXISTS(SELECT 1 FROM imported_entry_owned o
+             WHERE o.playlist_id=playlist_items.playlist_id AND o.track_id=playlist_items.track_id)
+         RETURNING track_id",
+        [],
+    )
+    .map_err(err)?;
     let mut winners = regs
         .into_iter()
         .filter_map(|(key, r)| selected(&r).map(|v| (key, r, v)))
@@ -742,7 +806,7 @@ pub fn project(c: &Connection) -> Result<(), String> {
         }
         c.execute("INSERT INTO playlist_items(playlist_id,track_id,position) VALUES(?1,?2,?3) ON CONFLICT(playlist_id,track_id) DO UPDATE SET position=excluded.position",params![v.playlist_id,t.id,v.order as i64]).map_err(err)?;
     }
-    Ok(())
+    super::track_cleanup::collect_unreferenced(c, &candidates).map_err(err)
 }
 pub fn owned(c: &Connection, playlist: &str, track: &str) -> rusqlite::Result<bool> {
     init(c)?;
@@ -809,6 +873,55 @@ pub fn remove_missing(
         Cell::Value(serde_json::to_value(entry).map_err(err)?),
     )?;
     tx.commit().map_err(err)
+}
+
+/// Core membership is a compatibility mirror. Only a local slot operation may
+/// author its delta; receiving a slot is not another user operation.
+pub struct MirrorCapture {
+    owned: BTreeSet<(String, String)>,
+    dirty: BTreeSet<(String, String)>,
+}
+impl MirrorCapture {
+    pub fn new(c: &Connection, target: &str) -> Result<Self, String> {
+        init(c).map_err(err)?;
+        let cursor = runtime(c, &format!("mirror:{target}"))?
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let mut q = c
+            .prepare("SELECT playlist_id,track_id FROM imported_entry_owned")
+            .map_err(err)?;
+        let owned = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(err)?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()
+            .map_err(err)?;
+        let mut q = c
+            .prepare(
+                "SELECT playlist_id,track_id FROM imported_entry_mirror_intents WHERE revision>?1",
+            )
+            .map_err(err)?;
+        let dirty = q
+            .query_map([cursor], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(err)?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()
+            .map_err(err)?;
+        Ok(Self { owned, dirty })
+    }
+    pub fn allow_item(&self, entity: &str) -> bool {
+        let Some((playlist, track)) = entity.strip_prefix("item:").and_then(|s| s.split_once('|'))
+        else {
+            return true;
+        };
+        let key = (playlist.to_string(), track.to_string());
+        !self.owned.contains(&key) || self.dirty.contains(&key)
+    }
+    pub fn remote_track(&self, id: &str) -> bool {
+        self.owned.iter().any(|(_, t)| t == id) && !self.dirty.iter().any(|(_, t)| t == id)
+    }
+}
+pub fn acknowledge_core(c: &Connection, target: &str) -> Result<(), String> {
+    let revision = runtime(c, "revision")?.unwrap_or_else(|| "0".into());
+    put_runtime(c, &format!("mirror:{target}"), &revision)
 }
 
 #[cfg(test)]
@@ -888,6 +1001,48 @@ mod tests {
         merge(b, &registers(a, false).unwrap()).unwrap();
         tx.commit().unwrap()
     }
+    #[test]
+    fn spotify_import_uses_existing_archive_and_sync_registers() {
+        let source = db();
+        let synced = db();
+        let archive_only = db();
+        let mut song = song("示例曲目");
+        song.source_id = "spotify:track:4uLU6hMCjMI75M1A2tKUQC".into();
+        song.album = Some("示例专辑".into());
+        let rows = [SeedRow {
+            order: 0,
+            song: song.clone(),
+        }];
+        seed(&source, LIST, "Spotify 歌单", "spotify", &rows).unwrap();
+        edit(&source, 0, 1, "manual");
+        replicate(&source, &synced);
+        let entry = list(&synced, LIST).unwrap().remove(0);
+        assert_eq!(entry.song.source_id, song.source_id);
+        assert_eq!(entry.song.album, song.album);
+        assert_eq!(entry.track_id, Some(track(1).id));
+
+        archive_only
+            .execute(
+                "INSERT INTO playlists(id,name) VALUES(?1,'Spotify 歌单')",
+                [LIST],
+            )
+            .unwrap();
+        let archive = serde_json::json!({
+            "source": "spotify",
+            "rows": [{"order": 0, "song": song, "status": "missing"}]
+        });
+        archive_only
+            .execute(
+                "INSERT INTO playlist_import_archives VALUES(?1,?2,CURRENT_TIMESTAMP)",
+                params![LIST, archive.to_string()],
+            )
+            .unwrap();
+        migrate_archive(&archive_only, LIST).unwrap();
+        let recovered = list(&archive_only, LIST).unwrap().remove(0);
+        assert_eq!(recovered.song.source_id, entry.song.source_id);
+        assert!(recovered.track_id.is_none());
+    }
+
     #[test]
     fn removing_unmatched_slot_survives_sync_and_reseeding() {
         let a = db();
@@ -1253,53 +1408,4 @@ mod tests {
         migrate_archive(&b, LIST).unwrap();
         assert_eq!(before, registers(&b, false).unwrap());
     }
-}
-
-/// Core membership is a compatibility mirror. Only a local slot operation may
-/// author its delta; receiving a slot is not another user operation.
-pub struct MirrorCapture {
-    owned: BTreeSet<(String, String)>,
-    dirty: BTreeSet<(String, String)>,
-}
-impl MirrorCapture {
-    pub fn new(c: &Connection, target: &str) -> Result<Self, String> {
-        init(c).map_err(err)?;
-        let cursor = runtime(c, &format!("mirror:{target}"))?
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let mut q = c
-            .prepare("SELECT playlist_id,track_id FROM imported_entry_owned")
-            .map_err(err)?;
-        let owned = q
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(err)?
-            .collect::<rusqlite::Result<BTreeSet<_>>>()
-            .map_err(err)?;
-        let mut q = c
-            .prepare(
-                "SELECT playlist_id,track_id FROM imported_entry_mirror_intents WHERE revision>?1",
-            )
-            .map_err(err)?;
-        let dirty = q
-            .query_map([cursor], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(err)?
-            .collect::<rusqlite::Result<BTreeSet<_>>>()
-            .map_err(err)?;
-        Ok(Self { owned, dirty })
-    }
-    pub fn allow_item(&self, entity: &str) -> bool {
-        let Some((playlist, track)) = entity.strip_prefix("item:").and_then(|s| s.split_once('|'))
-        else {
-            return true;
-        };
-        let key = (playlist.to_string(), track.to_string());
-        !self.owned.contains(&key) || self.dirty.contains(&key)
-    }
-    pub fn remote_track(&self, id: &str) -> bool {
-        self.owned.iter().any(|(_, t)| t == id) && !self.dirty.iter().any(|(_, t)| t == id)
-    }
-}
-pub fn acknowledge_core(c: &Connection, target: &str) -> Result<(), String> {
-    let revision = runtime(c, "revision")?.unwrap_or_else(|| "0".into());
-    put_runtime(c, &format!("mirror:{target}"), &revision)
 }

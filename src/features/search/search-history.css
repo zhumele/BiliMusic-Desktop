@@ -9,7 +9,7 @@
   border: 1px solid transparent;
   border-radius: 8px;
   font: inherit;
-  font-size: 13px;
+  font-size: var(--text-13);
   line-height: 1.25;
   white-space: nowrap;
   cursor: pointer;
@@ -75,7 +75,7 @@
   border: 0;
   border-radius: 7px;
   font: inherit;
-  font-size: 14px;
+  font-size: var(--text-14);
   text-align: left;
   cursor: pointer;
 }
@@ -97,7 +97,7 @@
 .collection-dialog.collection-dialog-mobile-sheet.search-history-dialog { width: 100%; }
 .collection-dialog-sheet-layer > .collection-dialog.collection-dialog-mobile-sheet.search-history-dialog {
   max-height: 72vh;
-  max-height: min(72dvh, calc(var(--visible-height, 100dvh) - max(48px, var(--native-safe-top, env(safe-area-inset-top, 0px)))));
+  max-height: min(72dvh, calc(var(--visible-height, 100dvh) - max(48px, var(--safe-area-top,var(--native-safe-top,env(safe-area-inset-top,0px))))));
   overflow: hidden;
 }
 [data-layout="mobile"] .search-history-strip button,

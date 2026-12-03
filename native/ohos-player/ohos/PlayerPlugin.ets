@@ -12,9 +12,12 @@ import { util } from '@kit.ArkTS';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { webview } from '@kit.ArkWeb';
 import { Artwork } from './Artwork';
 import { AutomaticResumePolicy, playbackStartPosition } from './ResumePolicy';
 import { putWebDAV, WebDAVUpload } from './WebDAV';
+import { LocalBackupArgs, pickLocalBackup } from './LocalBackup';
+import { NeteaseLoginDialog } from './NeteaseLogin';
 import native from 'libbilimusic_lib.so';
 import { NativeQueue, QueueUpdate, QueueTrack, ResolveResult, NotificationLyricLine } from './NativeQueue';
 
@@ -25,6 +28,7 @@ interface Args {
   loudnessGainDb?: number; loudnessEnabled?: boolean; loudnessRevision?: number; settingsRevision?: number;
   position?: number; volume?: number; playing?: boolean; collectionRef?: string;
   rate?: number; seamless?: boolean; action?: string; value?: number | string; accountSession?: string;
+  keepSystemInsets?: boolean;
   key?: string; remove?: boolean;
   automaticResume?: AutomaticResumePolicy; preserveSession?: boolean; request?: number;
 }
@@ -47,6 +51,7 @@ interface DiagnosticEnvironment {
   osBuild: string;
   apiLevel: number;
   deviceModel: string;
+  webviewVersion?: string;
 }
 interface PlaybackDiagnosticEvent {
   operation: string; area: string; step: string; outcome: string; engine: string;
@@ -57,6 +62,10 @@ interface ListeningSample {
   accountSession: string; trackId: string; seconds?: number; position?: number;
   observedAt: number; sessionId?: string; collectionRef?: string;
 }
+interface ResumeCheckpointRequest {
+  trackId: string; accountSession: string; after: number; duration: number; threshold: number;
+}
+interface ResumeCheckpointReply { position?: number | null }
 
 function mediaErrorCode(code?: number): string | undefined {
   return typeof code === 'number' && Number.isSafeInteger(code) ? `ohos_media:${code}` : undefined;
@@ -102,6 +111,7 @@ export class PlayerPlugin {
     if (!track) { await this.control({action:'pause'}); return; }
     const accountSession = this.playbackAccount || this.queue.accountSession;
     if (accountSession !== this.queue.accountSession) { await this.control({action:'pause'}); return; }
+    this.cancelResumeSeek();
     this.cancelResolution(); this.cancelSourceSwitch?.(); this.cancelPreparation?.();
     this.accountListening(true);
     this.sessionId = util.generateRandomUUID(true);
@@ -159,7 +169,9 @@ export class PlayerPlugin {
   private sessionActive: boolean = false;
   private sessionActivation: Promise<void> = Promise.resolve();
   private win: window.Window | null = null;
+  private neteaseLogin = new NeteaseLoginDialog();
   private lightTheme: boolean = false;
+  private hiddenSystemBars = new Set<window.SpecificSystemBar>();
   private windowAppearanceTasks: Promise<void> = Promise.resolve();
   private tasks: Promise<void> = Promise.resolve();
   private id: string = '';
@@ -203,6 +215,10 @@ export class PlayerPlugin {
   private previousPosition: number = -1;
   private previousAt: number = 0;
   private positionSavedAt: number = 0;
+  private positionObservedAt: number = 0;
+  private observedPositionMs: number = -1;
+  private userPositionSeek: boolean = false;
+  private finishResumeSeek: (() => void) | null = null;
   private initialPositionPending: boolean = false;
   private listeningSeconds: number = 0;
   private sessionId: string = util.generateRandomUUID(true);
@@ -266,28 +282,38 @@ export class PlayerPlugin {
     this.lyricTimer = setInterval(() => { this.setMetadata(this.mediaRevision).catch(() => {}); },250);
   }
 
-  async setWindow(win: window.Window): Promise<void> {
-    this.win = win;
-    // Keep the same window geometry when moving between library and playback.
-    await win.setWindowLayoutFullScreen(true).catch(() => {});
-    await this.applyBarTheme();
+  setWindow(win: window.Window): Promise<void> {
+    return this.queueWindowAppearance(async () => {
+      if (this.destroyed) return;
+      if (this.win !== win) this.hiddenSystemBars.clear();
+      this.win = win;
+      // Keep the same window geometry when moving between library and playback.
+      await win.setWindowLayoutFullScreen(true).catch(() => {});
+      await this.setBarTheme(win);
+    });
   }
 
-  private applyBarTheme(lightTheme?: boolean): Promise<void> {
-    const update = this.windowAppearanceTasks.then(async () => {
-      if (lightTheme !== undefined) this.lightTheme = lightTheme;
-      const win = this.win;
-      if (!win || this.destroyed) return;
-
-      const background = this.lightTheme ? '#F4F6FA' : '#071019';
-      const text = this.lightTheme ? '#203044' : '#FFFFFF';
-      const barBackground = win.getWindowProperties().isLayoutFullScreen ? '#00000000' : background;
-      win.setWindowBackgroundColor(background);
-      await win.setWindowSystemBarProperties({ statusBarColor: barBackground, navigationBarColor: barBackground,
-        statusBarContentColor: text, navigationBarContentColor: text });
-    });
+  private queueWindowAppearance(apply: () => Promise<void>): Promise<void> {
+    const update = this.windowAppearanceTasks.then(apply);
     this.windowAppearanceTasks = update.catch(() => {});
     return update;
+  }
+
+  private applyBarTheme(lightTheme: boolean): Promise<void> {
+    return this.queueWindowAppearance(async () => {
+      this.lightTheme = lightTheme;
+      const win = this.win;
+      if (win && !this.destroyed) await this.setBarTheme(win);
+    });
+  }
+
+  private async setBarTheme(win: window.Window): Promise<void> {
+    const background = this.lightTheme ? '#F4F6FA' : '#071019';
+    const text = this.lightTheme ? '#203044' : '#FFFFFF';
+    const barBackground = win.getWindowProperties().isLayoutFullScreen ? '#00000000' : background;
+    win.setWindowBackgroundColor(background);
+    await win.setWindowSystemBarProperties({ statusBarColor: barBackground, navigationBarColor: barBackground,
+      statusBarContentColor: text, navigationBarContentColor: text });
   }
 
   private windowInsets(): WindowInsets {
@@ -322,6 +348,7 @@ export class PlayerPlugin {
     try {
       let result: Object = new EmptyResult();
       if (args.action === 'windowInsets') result = this.windowInsets();
+      else if (args.action === 'immersive') await this.setImmersive(Number(args.value) === 1, args.keepSystemInsets === true);
       else await this.applyBarTheme(Number(args.value) === 1);
       native.tauriOhosPluginResponse(request.id, true, JSON.stringify(result));
     } catch (error) {
@@ -329,8 +356,37 @@ export class PlayerPlugin {
     }
   }
 
+  private setImmersive(active: boolean, keepSystemInsets: boolean): Promise<void> {
+    return this.queueWindowAppearance(async () => {
+      const win = this.win;
+      if (!win || this.destroyed) return;
+      const hidden = active && !keepSystemInsets;
+      // The gesture indicator and three-button navigation bar are distinct.
+      const bars: window.SpecificSystemBar[] = ['status', 'navigation', 'navigationIndicator'];
+      for (const bar of bars) {
+        if (hidden === this.hiddenSystemBars.has(bar)) continue;
+        try {
+          await win.setSpecificSystemBarEnabled(bar, !hidden);
+          if (hidden) this.hiddenSystemBars.add(bar);
+          else this.hiddenSystemBars.delete(bar);
+        } catch (error) {
+          // Some window modes or navigation styles reject individual controls.
+          hilog.warn(0xB110, 'BiliMusicPlayer', 'System bar %{public}s: %{public}d', bar, (error as BusinessError).code ?? 0);
+        }
+      }
+    });
+  }
+
   dispatch(raw: string): void {
     const request = JSON.parse(raw) as Request;
+    if (request.plugin === 'ohos-player' && request.command === 'netease_web_login') {
+      void this.openNeteaseLogin(request.id);
+      return;
+    }
+    if (request.plugin === 'ohos-player' && request.command === 'netease_web_login_cancel') {
+      this.neteaseLogin.cancel().then(() => native.tauriOhosPluginResponse(request.id, true, '{}'));
+      return;
+    }
     if (request.plugin === 'ohos-player' && request.command === 'diagnostic_environment') {
       const environment: DiagnosticEnvironment = {
         osVersion: deviceInfo.displayVersion,
@@ -338,6 +394,12 @@ export class PlayerPlugin {
         apiLevel: deviceInfo.sdkApiVersion,
         deviceModel: deviceInfo.productModel,
       };
+      try {
+        const version = /\bArkWeb\/([0-9.]+)/.exec(webview.WebviewController.getDefaultUserAgent());
+        if (version) environment.webviewVersion = version[1];
+      } catch (_) {
+        // The runtime can still be initializing during early diagnostics.
+      }
       native.tauriOhosPluginResponse(request.id, true, JSON.stringify(environment));
       return;
     }
@@ -346,7 +408,14 @@ export class PlayerPlugin {
       try { const owner=this.queue.owner,session=this.queue.accountSession; if(this.queue.update(JSON.parse(request.payload) as QueueUpdate) && (owner!==this.queue.owner || session!==this.queue.accountSession || this.pendingResolve!==null && !this.queue.find(this.id))) { const pending=this.pendingResolve!==null; this.cancelResolution(); if(pending){this.desiredPlaying=false;this.status='paused';this.emit();} } native.tauriOhosPluginResponse(request.id,true,JSON.stringify(new EmptyResult())); }
       catch(error) {native.tauriOhosPluginResponse(request.id,false,JSON.stringify({message:String(error)} as BridgeError));} return;
     }
-    if (request.plugin === 'ohos-player' && request.command === 'play') { this.cancelResolution(); this.upgradeIntent += 1; this.pendingUpgradeUrl = ''; this.cancelSourceSwitch?.(); }
+    if (request.plugin === 'ohos-player' && request.command === 'play') {
+      this.cancelResumeSeek();
+      this.cancelResolution(); this.upgradeIntent += 1; this.pendingUpgradeUrl = ''; this.cancelSourceSwitch?.();
+    }
+    if (request.plugin === 'ohos-player' && (request.command === 'exportLocalBackupToDirectory' || request.command === 'pickLocalBackupFromDirectory')) {
+      this.localBackup(request);
+      return;
+    }
     if (request.plugin === 'ohos-player' && request.command === 'webdav_put') {
       // Uploads must not queue playback controls behind a slow connection.
       this.upload(request);
@@ -362,11 +431,13 @@ export class PlayerPlugin {
         }
         return;
       }
-      if (args.action === 'theme' || args.action === 'windowInsets') {
+      if (args.action === 'theme' || args.action === 'windowInsets' || args.action === 'immersive') {
         this.respondToWindowControl(request, args);
         return;
       }
-      if (args.action === 'loudness' || args.action === 'pause' || args.action === 'stop' || args.action === 'prepare' || this.cancelSourceSwitch !== null && ['seek','rate','volume','collection','loudness'].includes(args.action ?? '')) {
+      if (args.action === 'loudness' || args.action === 'pause' || args.action === 'stop' || args.action === 'prepare' ||
+          args.action === 'seek' && this.finishResumeSeek !== null ||
+          this.cancelSourceSwitch !== null && ['seek','rate','volume','collection','loudness'].includes(args.action ?? '')) {
         // A preparation promise must never delay a user's pause/stop intent.
         this.control(args).then(() => native.tauriOhosPluginResponse(request.id,true,JSON.stringify(new EmptyResult())))
           .catch(() => native.tauriOhosPluginResponse(request.id,false,JSON.stringify({message:'无法停止播放，请重试'} as BridgeError)));
@@ -385,6 +456,35 @@ export class PlayerPlugin {
         native.tauriOhosPluginResponse(request.id, false, JSON.stringify({ message, code } as BridgeError));
       }
     });
+  }
+
+  private async openNeteaseLogin(request: number): Promise<void> {
+    try {
+      if (!this.win || this.destroyed) throw new Error();
+      const result = await this.neteaseLogin.open(this.win, this.lightTheme);
+      native.tauriOhosPluginResponse(request, true, JSON.stringify(result));
+    } catch (_) {
+      native.tauriOhosPluginResponse(request, false, JSON.stringify({ message: '无法打开网易云登录页' } as BridgeError));
+    }
+  }
+
+  private localBackupOpen: boolean = false;
+
+  private async localBackup(request: Request): Promise<void> {
+    if (this.localBackupOpen || this.destroyed) {
+      native.tauriOhosPluginResponse(request.id, false, JSON.stringify({ message: '文件夹选择器暂不可用，请重试' } as BridgeError));
+      return;
+    }
+    this.localBackupOpen = true;
+    try {
+      const args = JSON.parse(request.payload) as LocalBackupArgs;
+      const result = await pickLocalBackup(this.context, request.command === 'exportLocalBackupToDirectory', args);
+      native.tauriOhosPluginResponse(request.id, true, JSON.stringify(result));
+    } catch (error) {
+      native.tauriOhosPluginResponse(request.id, false, JSON.stringify({ message: (error as Error).message } as BridgeError));
+    } finally {
+      this.localBackupOpen = false;
+    }
   }
 
   private async upload(request: Request): Promise<void> {
@@ -530,7 +630,7 @@ export class PlayerPlugin {
   }
 
   private enqueueControl(action: string, value: number = 0): void {
-    if (action === 'pause' || action === 'stop') {
+    if (action === 'pause' || action === 'stop' || action === 'seek' && this.finishResumeSeek !== null) {
       void this.control({ action, value }).catch(() => {});
       return;
     }
@@ -597,8 +697,11 @@ export class PlayerPlugin {
 
   private async ensureSession(revision: number): Promise<void> {
     if (!this.session) {
+      // Metadata and playback state are published by play()/setMetadata() and
+      // the playback-status path; the rule only inspects the creation site.
+      // eslint-disable-next-line @correctness/avsession-metadata-check
       this.session = await avSession.createAVSession(this.context, 'BiliMusic', 'audio');
-      this.session.on('play', () => this.enqueueControl('resume'));
+      this.session.on('play', () => this.enqueueControl('resume-user'));
       this.session.on('pause', () => this.enqueueControl('pause'));
       this.session.on('stop', () => this.enqueueControl('stop'));
       this.session.on('seek', position => this.enqueueControl('seek', position / 1000));
@@ -622,7 +725,8 @@ export class PlayerPlugin {
 
   private async startBackground(): Promise<void> {
     if (this.background) return;
-    const want: Want = { bundleName: 'app.bilimusic.harmony', abilityName: 'EntryAbility' };
+    const ability = this.context.abilityInfo;
+    const want: Want = { bundleName: ability.bundleName, abilityName: ability.name };
     const agent = await wantAgent.getWantAgent({ wants: [want], operationType: wantAgent.OperationType.START_ABILITY,
       requestCode: 0, wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG] });
     await backgroundTaskManager.startBackgroundRunning(this.context, backgroundTaskManager.BackgroundMode.AUDIO_PLAYBACK, agent);
@@ -695,6 +799,10 @@ export class PlayerPlugin {
     this.accountListening(true);
     this.playbackAccount = args.accountSession ?? this.queue.accountSession;
     this.pendingSeek = -1;
+    this.positionObservedAt = 0;
+    this.observedPositionMs = -1;
+    this.positionSavedAt = 0;
+    this.userPositionSeek = false;
     this.initialPositionPending = true;
     const previous = this.player; this.player = null;
     this.setTrackMetadata(args.id, args.title, args.artist, args.album, args.durationSeconds);
@@ -715,7 +823,12 @@ export class PlayerPlugin {
     this.watchOutputRoute(player);
     void this.setMetadata(revision);
     let initialSeekDone: (() => void) | null = null;
-    player.on('seekDone', () => { if (this.player !== player) return; this.pendingSeek = -1; this.mediaAdvancedAt = Date.now(); this.watchdogPosition = player.currentTime; initialSeekDone?.(); this.emit(); });
+    player.on('seekDone', position => {
+      if (this.player !== player) return;
+      this.didSeek(player, position);
+      initialSeekDone?.();
+      this.emit();
+    });
     player.on('audioInterrupt', event => this.audioInterrupted(player, event));
     try { await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error('音频准备超时，请重试')), 12000);
@@ -736,9 +849,9 @@ export class PlayerPlugin {
           if (state === 'initialized') { await player.prepare(); return; }
           if (state === 'prepared') { this.diagnostic('media-ready', 'succeeded'); clearTimeout(timeout); resolve(); return; }
           if (state === 'playing') this.status = 'playing';
-          else if (state === 'paused') { this.accountListening(true); this.status = 'paused'; }
+          else if (state === 'paused') { this.accountListening(true, this.status === 'playing'); this.status = 'paused'; }
           else if (state === 'completed') {
-            this.accountListening(true); this.status = 'paused'; this.previousPosition = -1;
+            this.accountListening(true, true); this.status = 'paused'; this.previousPosition = -1;
             this.emit(); void this.advance(1,true); return;
           }
           else if (state === 'error') {
@@ -796,9 +909,13 @@ export class PlayerPlugin {
     const valid=():boolean=>!cancelled && this.player===original && this.mediaRevision===revision && this.seekRevision===seek;
     candidate.on('error',error=>{if(this.player===candidate){this.setPlaybackError('音频加载失败，请重新播放',mediaErrorCode(error.code) ?? 'audio_prepare_failed');this.emit();}else failed?.(new Error('新音源无法播放，已保留原音质'));});
     candidate.on('audioInterrupt',event=>this.audioInterrupted(candidate,event));
-    candidate.on('seekDone',position=>{seekDone?.(position);seekDone=null;if(this.player===candidate){this.pendingSeek=-1;this.emit();}});
+    candidate.on('seekDone', position => {
+      seekDone?.(position);
+      seekDone = null;
+      if (this.player === candidate) { this.didSeek(candidate, position); this.emit(); }
+    });
     candidate.on('stateChange',async state=>{
-      if(this.player===candidate){if(state==='playing')this.status='playing';else if(state==='paused')this.status='paused';else if(state==='completed'){this.accountListening(true);this.status='paused';this.emit();void this.advance(1,true);return;}this.emit();return;}
+      if(this.player===candidate){if(state==='playing')this.status='playing';else if(state==='paused'){this.accountListening(true, this.status==='playing');this.status='paused';}else if(state==='completed'){this.accountListening(true, true);this.status='paused';this.emit();void this.advance(1,true);return;}this.emit();return;}
       if(cancelled)return;
       try{if(state==='initialized')await candidate.prepare();else if(state==='prepared')ready?.();else if(state==='error')failed?.(new Error('新音源无法播放，已保留原音质'));}catch(error){failed?.(new Error(String(error)));}
     });
@@ -846,15 +963,88 @@ export class PlayerPlugin {
     this.player?.setSpeed(index as media.PlaybackSpeed); this.rate = rate;
   }
 
+  private didSeek(player: media.AVPlayer, position: number): void {
+    // A delayed resume seek can arrive after a user has picked a different position.
+    // AVPlayer reports the requested offset in seekDone, and the actual offset in currentTime.
+    if ((this.userPositionSeek || this.finishResumeSeek !== null) &&
+        Math.abs(this.pendingSeek - position) > 1) return;
+    this.pendingSeek = -1;
+    this.mediaAdvancedAt = Date.now();
+    this.watchdogPosition = player.currentTime;
+    if (this.userPositionSeek) {
+      this.userPositionSeek = false;
+      this.savePlaybackPosition(true, player.currentTime, true);
+    }
+    this.finishResumeSeek?.();
+  }
+
+  private cancelResumeSeek(): void {
+    if (this.finishResumeSeek === null) return;
+    this.seekRevision += 1;
+    this.finishResumeSeek();
+  }
+
+  private newerResumePosition(player: media.AVPlayer): number | undefined {
+    const threshold = this.queue.checkpointThreshold();
+    if (this.positionObservedAt <= 0 || threshold < 0 || !this.playbackAccount ||
+        this.playbackAccount !== this.queue.accountSession) return undefined;
+    const request: ResumeCheckpointRequest = {
+      trackId: this.id, accountSession: this.playbackAccount, after: this.positionObservedAt,
+      duration: player.duration / 1000, threshold,
+    };
+    try {
+      const reply = JSON.parse(native.bilimusicOhosResumeCheckpoint(JSON.stringify(request))) as ResumeCheckpointReply | null;
+      return reply?.position ?? undefined;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  private async resume(userRequested: boolean): Promise<void> {
+    const player = this.player;
+    const position = userRequested && player && this.status === 'paused' && this.pendingSeek < 0 &&
+      this.cancelSourceSwitch === null ? this.newerResumePosition(player) : undefined;
+    this.desiredPlaying = true;
+    this.mediaAdvancedAt = Date.now();
+    this.watchdogPosition = -1;
+    this.error = '';
+    if (!player) return;
+    const mediaRevision = this.mediaRevision, seekRevision = this.seekRevision;
+    const owner = this.queue.owner, version = this.queue.version, account = this.queue.accountSession;
+    const valid = (): boolean => !this.destroyed && this.player === player && this.desiredPlaying &&
+      this.mediaRevision === mediaRevision && this.seekRevision === seekRevision &&
+      this.queue.owner === owner && this.queue.version === version && this.queue.accountSession === account;
+    if (position !== undefined && Math.abs(position * 1000 - player.currentTime) > 50) {
+      this.pendingSeek = position * 1000;
+      await new Promise<void>((resolve) => {
+        const complete = () => {
+          clearTimeout(timeout);
+          this.finishResumeSeek = null;
+          this.pendingSeek = -1;
+          resolve();
+        };
+        const timeout = setTimeout(complete, 3000);
+        this.finishResumeSeek = complete;
+        try { player.seek(position * 1000, media.SeekMode.SEEK_CLOSEST); }
+        catch (_) { complete(); }
+      });
+    }
+    if (!valid()) return;
+    await this.startBackground();
+    if (valid()) await player.play();
+    else await this.stopBackground();
+  }
+
   private async control(args: Args): Promise<void> {
     const value = typeof args.value === 'number' ? args.value : 0;
     if (args.action === 'pause' || args.action === 'stop') this.cancelResolution();
-    if (args.action === 'pause' || args.action === 'stop' || args.action === 'resume') {
+    if (args.action === 'pause' || args.action === 'stop' || args.action === 'resume' || args.action === 'resume-user') {
       this.resumeAfterInterruption = false; this.interruptionRevision += 1;
     }
     if (args.action === 'pause' || args.action === 'stop' || args.action === 'seek') this.upgradeIntent += 1;
     switch (args.action) {
       case 'prepare': {
+        this.cancelResumeSeek();
         this.cancelResolution(); this.cancelPreparation?.(); this.accountListening(true);
         this.playbackAccount = ''; this.initialPositionPending = true;
         this.desiredPlaying = false;
@@ -868,16 +1058,20 @@ export class PlayerPlugin {
       }
       case 'next': await this.advance(1); break;
       case 'previous': await this.advance(-1); break;
-      case 'resume': this.desiredPlaying = true; this.mediaAdvancedAt = Date.now(); this.watchdogPosition = -1; this.error = ''; if (this.player) { const player=this.player; await this.startBackground(); if(this.desiredPlaying && this.player===player) await player.play(); else await this.stopBackground(); } break;
+      case 'resume':
+      case 'resume-user':
+        await this.resume(args.action === 'resume-user'); break;
       case 'pause':
       case 'interruptionPause':
         this.desiredPlaying = false;
         this.accountListening(true); this.status = 'paused';
+        this.finishResumeSeek?.();
         if (this.player?.state === 'playing') await this.player.pause();
         await this.stopBackground(); break;
       case 'stop': {
         this.pendingUpgradeUrl = '';
         this.desiredPlaying = false;
+        this.finishResumeSeek?.();
         const revision = ++this.mediaRevision;
         this.cancelSourceSwitch?.(); this.cancelPreparation?.(); this.accountListening(true);
         const previous = this.player; this.player = null;
@@ -889,7 +1083,27 @@ export class PlayerPlugin {
         await this.stopBackground();
         break;
       }
-      case 'seek': this.seekRevision += 1; this.pendingSeek = Math.max(0, value * 1000); this.mediaAdvancedAt = Date.now(); this.watchdogPosition = -1; this.accountListening(true); this.previousPosition = -1; this.player?.seek(Math.max(0, value * 1000)); break;
+      case 'seek':
+        this.seekRevision += 1;
+        if (this.finishResumeSeek !== null) this.desiredPlaying = false;
+        this.finishResumeSeek?.();
+        if (this.player) {
+          this.accountListening(true);
+          const duration = this.player.duration;
+          const position = Math.max(0, value * 1000);
+          this.pendingSeek = duration > 0 ? Math.min(position, duration) : position;
+          this.userPositionSeek = true;
+          this.mediaAdvancedAt = Date.now();
+          this.watchdogPosition = -1;
+          this.previousPosition = -1;
+          try { this.player.seek(this.pendingSeek, media.SeekMode.SEEK_CLOSEST); }
+          catch (error) {
+            this.pendingSeek = -1;
+            this.userPositionSeek = false;
+            throw new Error(String(error));
+          }
+        }
+        break;
       case 'loudness': if(this.outputGain.configure(value > 0,args.settingsRevision ?? 0)) this.applyOutput(true); break;
       case 'volume': this.volume = Math.max(0, Math.min(1, value)); this.applyOutput(); break;
       case 'rate': this.accountListening(true); this.applyRate(value); break;
@@ -909,7 +1123,7 @@ export class PlayerPlugin {
     this.emit();
   }
 
-  private accountListening(flush: boolean = false): void {
+  private accountListening(flush: boolean = false, observePosition: boolean = false): void {
     const accountSession = this.playbackAccount;
     if (!this.listeningObserved || !accountSession) return;
     const now = Date.now();
@@ -925,14 +1139,30 @@ export class PlayerPlugin {
     }
     this.previousAccount = accountSession; this.previousId = this.id; this.previousPosition = position; this.previousAt = now;
     if (flush || this.listeningSeconds >= 15) this.flushListening(accountSession, this.id, now);
-    if (!this.initialPositionPending && (flush || now - this.positionSavedAt >= 15000) && this.id) {
-      this.positionSavedAt = now;
-      const state = this.snapshot();
-      const saved = state.position < 1 || (state.duration > 0 && state.position >= state.duration - 1) ? 0 : state.position;
-      const sample: ListeningSample = { accountSession, trackId: this.id, position: saved,
-        observedAt: now, collectionRef: this.collectionRef || undefined };
-      native.bilimusicOhosListening(JSON.stringify(sample));
+    const positionMs = observePosition && this.player ? this.player.currentTime : undefined;
+    this.savePlaybackPosition(flush, positionMs, observePosition && this.player?.state === 'completed');
+  }
+
+  private savePlaybackPosition(force: boolean, observedPosition?: number, updateUnchanged: boolean = false): void {
+    const player = this.player, accountSession = this.playbackAccount;
+    if (!player || !accountSession || !this.id || this.initialPositionPending || this.pendingSeek >= 0 ||
+        !this.listeningObserved) return;
+    const now = Date.now();
+    const positionMs = observedPosition ?? (player.state === 'playing' ? player.currentTime : undefined);
+    if (positionMs !== undefined && Number.isFinite(positionMs) &&
+        (positionMs !== this.observedPositionMs || updateUnchanged)) {
+      this.observedPositionMs = positionMs;
+      this.positionObservedAt = now;
     }
+    if (this.positionObservedAt <= 0 || !force && now - this.positionSavedAt < 15000) return;
+    this.positionSavedAt = now;
+    const position = this.observedPositionMs / 1000, duration = player.duration / 1000;
+    const saved = position < 1 || (duration > 0 && position >= duration - 1) ? 0 : position;
+    const sample: ListeningSample = {
+      accountSession, trackId: this.id, position: saved, observedAt: this.positionObservedAt,
+      collectionRef: this.collectionRef || undefined,
+    };
+    native.bilimusicOhosListening(JSON.stringify(sample));
   }
 
   private flushListening(accountSession: string, id: string, now: number): void {
@@ -943,7 +1173,9 @@ export class PlayerPlugin {
   }
 
   private async secret(args: Args): Promise<SecretResult> {
-    if (!args.key?.startsWith('sync-')) throw new Error('Invalid credential key');
+    if (!args.key || (!args.key.startsWith('sync-') && !/^extension-[A-Za-z0-9_-]{43}$/.test(args.key))) {
+      throw new Error('Invalid credential key');
+    }
     const encoder = new util.TextEncoder();
     const query: asset.AssetMap = new Map();
     query.set(asset.Tag.ALIAS, encoder.encodeInto(args.key));
@@ -977,6 +1209,8 @@ export class PlayerPlugin {
   }
 
   async destroy(): Promise<void> {
+    this.cancelResumeSeek();
+    await this.neteaseLogin.cancel();
     this.cancelResolution();
     this.mediaRevision += 1; this.cancelSourceSwitch?.(); this.cancelPreparation?.(); this.artwork.clear();
     clearTimeout(this.outputTimer);

@@ -1,11 +1,15 @@
 use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, time::Duration};
+#[cfg(any(all(desktop, not(target_env = "ohos")), target_os = "android", test))]
+use std::cmp::Ordering;
+use std::{collections::HashSet, time::Duration};
 pub const DOWNLOAD_PAGE: &str = "https://bilimusic.cn/#download";
+pub const RELEASE_NOTES_PAGE: &str = "https://github.com/licpp/BiliMusic-Desktop/releases";
 pub const RELEASE_ENDPOINTS: [&str; 3] = [
     "https://bilimusic.cn/api/v1/releases",
     "https://gitee.com/yoaker/BiliMusic-Desktop/raw/main/website/releases.json",
     "https://raw.githubusercontent.com/licpp/BiliMusic-Desktop/main/website/releases.json",
 ];
+#[cfg(all(desktop, not(target_env = "ohos")))]
 pub const UPDATER_ENDPOINTS: [&str; 3] = [
     "https://bilimusic.cn/api/v1/updater",
     "https://gitee.com/yoaker/BiliMusic-Desktop/raw/main/website/updater.json",
@@ -17,6 +21,8 @@ pub const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 struct Manifest {
     version: String,
     platforms: Vec<Platform>,
+    #[serde(default, rename = "updateNotes")]
+    update_notes: serde_json::Value,
 }
 #[derive(Deserialize)]
 struct Platform {
@@ -33,6 +39,9 @@ struct Platform {
 }
 #[derive(Clone, Deserialize, Debug)]
 pub struct Channel {
+    // Present in the published manifest schema; this client selects channels by
+    // URL and has no use for the identifier yet.
+    #[allow(dead_code)]
     pub id: Option<String>,
     pub url: Option<String>,
 }
@@ -47,12 +56,20 @@ pub struct UpdateRelease {
     pub request_id: Option<String>,
     pub platform: Option<String>,
     pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub update_notes: Vec<String>,
 }
 #[derive(Clone, Debug)]
 pub struct DownloadPackage {
     pub version: String,
+    // Only the Android installer derives the APK version code from the build
+    // number; desktop updates use the updater plugin's manifest instead.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub build: u32,
     pub platform: String,
+    // Kept because the signed manifest names the asset; the download URL
+    // already carries the same name, so nothing reads it back today.
+    #[allow(dead_code)]
     pub file: String,
     pub size: u64,
     pub sha256: String,
@@ -80,13 +97,24 @@ pub fn current_build() -> u32 {
         .expect("build script validated the build number")
 }
 
+#[cfg(any(all(desktop, not(target_env = "ohos")), target_os = "android", test))]
 pub fn compare_release(version: &str, build: u32, current: &semver::Version) -> Option<Ordering> {
+    compare_release_for_build(version, build, current, current_build())
+}
+
+#[cfg(any(all(desktop, not(target_env = "ohos")), target_os = "android", test))]
+fn compare_release_for_build(
+    version: &str,
+    build: u32,
+    current: &semver::Version,
+    current_build: u32,
+) -> Option<Ordering> {
     Some(
         version
             .parse::<semver::Version>()
             .ok()?
             .cmp_precedence(current)
-            .then_with(|| build.cmp(&current_build())),
+            .then_with(|| build.cmp(&current_build)),
     )
 }
 
@@ -103,6 +131,62 @@ pub fn platform_id(os: &str, arch: &str, large: bool) -> Option<&'static str> {
         _ => None,
     }
 }
+
+fn applicable_notes(
+    notes: &serde_json::Value,
+    platform: &str,
+    current: (&str, u32),
+    target: (&str, u32),
+) -> Vec<String> {
+    let (Ok(installed), Ok(available), Some(groups)) = (
+        current.0.parse::<semver::Version>(),
+        target.0.parse::<semver::Version>(),
+        notes.as_array(),
+    ) else {
+        return Vec::new();
+    };
+    let mut applicable = groups
+        .iter()
+        .take(32)
+        .filter_map(|group| {
+            let version: semver::Version = group.get("version")?.as_str()?.parse().ok()?;
+            let build = group.get("builds")?.get(platform)?.as_u64()?;
+            if !(1..=50).contains(&build) || !version.pre.is_empty() || !version.build.is_empty() {
+                return None;
+            }
+            let build = build as u32;
+            let since_installed = version
+                .cmp_precedence(&installed)
+                .then(build.cmp(&current.1));
+            let through_target = version
+                .cmp_precedence(&available)
+                .then(build.cmp(&target.1));
+            if !since_installed.is_gt() || through_target.is_gt() {
+                return None;
+            }
+            Some((version, build, group.get("changes")?.as_array()?))
+        })
+        .collect::<Vec<_>>();
+    applicable.sort_by(|a, b| b.0.cmp_precedence(&a.0).then(b.1.cmp(&a.1)));
+    let mut seen = HashSet::new();
+    applicable
+        .into_iter()
+        .flat_map(|(_, _, changes)| changes.iter().take(12))
+        .filter_map(|change| {
+            let id = change.get("id")?.as_str()?;
+            let text = change.get("text")?.as_str()?.trim();
+            (!id.is_empty()
+                && id.len() <= 128
+                && !text.is_empty()
+                && text.chars().count() <= 160
+                && !text.chars().any(char::is_control)
+                && seen.insert(id))
+            .then(|| text.to_owned())
+        })
+        .take(16)
+        .collect()
+}
+
 fn parse_selection(
     bytes: &[u8],
     platform: Option<&'static str>,
@@ -129,6 +213,16 @@ fn parse_selection(
             .iter()
             .any(|c| c.url.as_deref().is_some_and(allowed_download))
     });
+    let update_notes = if let Some(platform) = platform.filter(|_| available) {
+        applicable_notes(
+            &manifest.update_notes,
+            platform,
+            (env!("CARGO_PKG_VERSION"), current_build()),
+            (&version, build),
+        )
+    } else {
+        Vec::new()
+    };
     let mut release = UpdateRelease {
         version: version.clone(),
         build,
@@ -138,6 +232,7 @@ fn parse_selection(
         request_id: None,
         platform: platform.map(str::to_owned),
         size: None,
+        update_notes,
     };
     let package = selected.and_then(|p| {
         let (file, size, sha256) = (p.file?, p.size?, p.sha256?);
@@ -439,6 +534,119 @@ mod tests {
                 .unwrap()
                 .1
                 .is_none()
+        );
+    }
+
+    fn verify_universal_car_update(manifest: &[u8], apk: &[u8]) {
+        use super::super::update_install::verify_download;
+
+        let current = "0.5.0".parse().unwrap();
+        let mut selections = Vec::new();
+        for (arch, id) in [("aarch64", "android-large"), ("arm", "android-large-armv7")] {
+            let (release, package) =
+                parse_selection(manifest, platform_id("android", arch, true)).unwrap();
+            let package = package.expect("car updater must accept the installer metadata");
+            assert!(release.available);
+            assert_eq!(release.platform.as_deref(), Some(id));
+            assert_eq!((release.version.as_str(), release.build), ("0.5.0", 4));
+            assert_eq!(release.size, Some(apk.len() as u64));
+            assert!(package.file.ends_with("_Android_LargeScreen_universal.apk"));
+            assert_eq!(
+                android_version_code(&package.version, package.build),
+                Some(50003)
+            );
+            for installed_build in [1, 2, 3] {
+                assert_eq!(
+                    compare_release_for_build(
+                        &release.version,
+                        release.build,
+                        &current,
+                        installed_build
+                    ),
+                    Some(Ordering::Greater)
+                );
+            }
+            assert_eq!(
+                compare_release_for_build(&release.version, release.build, &current, 4),
+                Some(Ordering::Equal)
+            );
+            assert!(verify_download(apk, &package).is_ok());
+            assert!(verify_download(&apk[..apk.len() - 1], &package).is_err());
+            selections.push((package.file, package.size, package.sha256));
+        }
+        assert_eq!(selections[0], selections[1]);
+    }
+
+    #[test]
+    fn universal_car_build_4_updates_old_universal_and_both_split_clients() {
+        let file = "BiliMusic_0.5.0_build4-car_Android_LargeScreen_universal.apk";
+        let apk = b"abc";
+        let mut platforms = vec![];
+        for id in ["android-large", "android-large-armv7"] {
+            platforms.push(serde_json::json!({
+                "id": id,
+                "status": "available",
+                "build": 4,
+                "file": file,
+                "size": apk.len(),
+                "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "channels": [
+                    {"id": "github", "url": format!("https://github.com/licpp/BiliMusic-Desktop/releases/download/v0.5.0/{file}")},
+                    {"id": "gitee", "url": format!("https://gitee.com/yoaker/BiliMusic-Desktop/releases/download/v0.5.0/{file}")}
+                ]
+            }));
+        }
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "version": "0.5.0",
+            "platforms": platforms
+        }))
+        .unwrap();
+        verify_universal_car_update(&manifest, apk);
+    }
+
+    #[test]
+    #[ignore = "requires BILIMUSIC_QA_CAR_MANIFEST and BILIMUSIC_QA_CAR_APK from a local build"]
+    fn local_universal_car_candidate_passes_update_and_download_checks() {
+        let read = |key| std::fs::read(std::env::var_os(key).expect(key)).expect(key);
+        verify_universal_car_update(
+            &read("BILIMUSIC_QA_CAR_MANIFEST"),
+            &read("BILIMUSIC_QA_CAR_APK"),
+        );
+    }
+
+    #[test]
+    fn update_notes_follow_the_selected_platform_and_build_range() {
+        let notes = serde_json::json!([
+            {"version":"0.4.6","builds":{"android":2},"changes":[{"id":"installed","text":"已经安装"}]},
+            {"version":"0.4.6","builds":{"android":3},"changes":[{"id":"shared","text":"较早修复"}]},
+            {"version":"0.4.6","builds":{"android-large":4,"android-large-armv7":4},"changes":[{"id":"car","text":"车机修复"}]},
+            {"version":"0.4.7","builds":{"android":1},"changes":[{"id":"shared","text":"新版本修复"},{"id":false,"text":"格式无效"}]},
+            {"version":"0.4.7","builds":{"android":2},"changes":[{"id":"future","text":"高于已选目标"}]},
+            {"version":false,"builds":{"android":3},"changes":[]}
+        ]);
+        assert_eq!(
+            applicable_notes(&notes, "android", ("0.4.6", 2), ("0.4.7", 1)),
+            ["新版本修复"]
+        );
+        assert_eq!(
+            applicable_notes(&notes, "android", ("0.4.6", 2), ("0.4.6", 4)),
+            ["较早修复"]
+        );
+        assert!(applicable_notes(&notes, "android", ("0.4.6", 3), ("0.4.6", 3)).is_empty());
+        for platform in ["android-large", "android-large-armv7"] {
+            assert_eq!(
+                applicable_notes(&notes, platform, ("0.4.6", 2), ("0.4.6", 4)),
+                ["车机修复"]
+            );
+        }
+        assert!(
+            applicable_notes(
+                &serde_json::Value::Bool(false),
+                "android",
+                ("0.4.6", 1),
+                ("0.4.6", 2)
+            )
+            .is_empty()
         );
     }
 }

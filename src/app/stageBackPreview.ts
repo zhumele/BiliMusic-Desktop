@@ -1,4 +1,4 @@
-type Preview = { frame: HTMLElement; scroll: Array<[HTMLElement, number, number]> }
+type Preview = {frame: HTMLElement; scroll: Array<[HTMLElement, number, number]>}
 
 // Keep the last visible layout as an inert underlay. React keeps ownership of
 // the actual route and restores its scroll and focus when navigation commits.
@@ -6,7 +6,7 @@ export function captureStagePreview(source: HTMLElement | null): Preview | undef
   if (!source) return
   const frame = source.cloneNode(false) as HTMLElement
   const scroll: Preview['scroll'] = []
-  const excluded = '[hidden], [inert], [role="dialog"], [role="menu"]'
+  const excluded = '[hidden], [inert], [role="dialog"], [role="menu"], .list-skeleton, .swipe-pane-placeholder'
   const prepare = (node: HTMLElement, copy: HTMLElement) => {
     if (node.scrollTop || node.scrollLeft) scroll.push([copy, node.scrollLeft, node.scrollTop])
     copy.removeAttribute('id')
@@ -22,7 +22,7 @@ export function captureStagePreview(source: HTMLElement | null): Preview | undef
     copy.querySelectorAll(excluded).forEach(node => node.remove())
     frame.append(copy)
   }
-  return { frame, scroll }
+  return {frame, scroll}
 }
 
 export function mountStagePreview(host: HTMLElement, preview?: Preview) {

@@ -13,6 +13,7 @@ mod cloud_transport;
 pub mod device_policy;
 pub mod devices;
 mod engine;
+mod history_delete;
 pub mod migration;
 pub mod model;
 pub mod outbox;
@@ -57,15 +58,15 @@ pub struct SyncState {
 impl SyncState {
     pub fn interrupt(&self) {
         self.source_hydration.cancel();
-        if let Ok(active) = self.statistics_active.lock() {
-            if let Some(token) = active.as_ref() {
-                token.cancel();
-            }
+        if let Ok(active) = self.statistics_active.lock()
+            && let Some(token) = active.as_ref()
+        {
+            token.cancel();
         }
-        if let Ok(active) = self.active.lock() {
-            if let Some(token) = active.as_ref() {
-                token.cancel();
-            }
+        if let Ok(active) = self.active.lock()
+            && let Some(token) = active.as_ref()
+        {
+            token.cancel();
         }
     }
     fn begin(&self) -> tokio_util::sync::CancellationToken {
@@ -280,17 +281,30 @@ fn sync_area_error(c: &rusqlite::Connection, key: &str) -> Result<Option<String>
     .transpose()
     .map(Option::flatten)
 }
+/// Arguments for [`sync_connect_v2`].
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncConnectRequest {
+    pub settings: Config,
+    pub username: String,
+    pub password: String,
+    pub consent: bool,
+}
+
 #[tauri::command]
-pub async fn sync_connect<R: tauri::Runtime>(
+pub async fn sync_connect_v2<R: tauri::Runtime>(
     app: AppHandle<R>,
     database: State<'_, Database>,
     provider: State<'_, BilibiliProvider>,
     state: State<'_, SyncState>,
-    mut settings: Config,
-    username: String,
-    password: String,
-    consent: bool,
+    request: SyncConnectRequest,
 ) -> Result<Status, String> {
+    let SyncConnectRequest {
+        mut settings,
+        username,
+        password,
+        consent,
+    } = request;
     state.interrupt();
     let _exchange = state.exchange_gate.lock().await;
     let _gate = state.gate.lock().await;
@@ -383,6 +397,40 @@ pub async fn sync_connect<R: tauri::Runtime>(
     save(&database, &settings)?;
     sync_status(database)
 }
+
+/// Deprecated flat-argument form of [`sync_connect_v2`], kept for plugin and
+/// older frontend builds. New callers must use the `_v2` command.
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "deprecated flat IPC shim; use sync_connect_v2"
+)]
+pub async fn sync_connect<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    database: State<'_, Database>,
+    provider: State<'_, BilibiliProvider>,
+    state: State<'_, SyncState>,
+    settings: Config,
+    username: String,
+    password: String,
+    consent: bool,
+) -> Result<Status, String> {
+    eprintln!("[deprecated] sync_connect is deprecated; use sync_connect_v2 with a request object");
+    sync_connect_v2(
+        app,
+        database,
+        provider,
+        state,
+        SyncConnectRequest {
+            settings,
+            username,
+            password,
+            consent,
+        },
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn sync_pause(
     database: State<'_, Database>,
@@ -412,12 +460,11 @@ pub async fn sync_disconnect<R: tauri::Runtime>(
     save(&database, &c)?;
     let mut revoke_error = None;
     if !c.uid.is_empty() {
-        if c.provider == "cloud" {
-            if let Some(value) = secret(&app, &c, None, false)? {
-                if let Ok(credentials) = serde_json::from_str::<transport::Secret>(&value) {
-                    revoke_error = transport::cloud_delete(&credentials, "session").await.err();
-                }
-            }
+        if c.provider == "cloud"
+            && let Some(value) = secret(&app, &c, None, false)?
+            && let Ok(credentials) = serde_json::from_str::<transport::Secret>(&value)
+        {
+            revoke_error = transport::cloud_delete(&credentials, "session").await.err();
         }
         secret(&app, &c, None, true)?;
     }
@@ -437,15 +484,15 @@ fn preserve_history(base: &mut Snapshot, local: &mut Snapshot, remote: &Snapshot
             base.records.insert(k.clone(), r.clone());
             local.records.insert(k.clone(), r.clone());
             let t = format!("track:{}", text(r, "trackId"));
-            if !local.records.contains_key(&t) {
-                if let Some(track) = remote.records.get(&t) {
-                    base.records.insert(t.clone(), track.clone());
-                    local.records.insert(t, track.clone());
-                    let lyric_key = format!("lyric:{}", text(r, "trackId"));
-                    if let Some(lyric) = remote.records.get(&lyric_key) {
-                        base.records.insert(lyric_key.clone(), lyric.clone());
-                        local.records.insert(lyric_key, lyric.clone());
-                    }
+            if !local.records.contains_key(&t)
+                && let Some(track) = remote.records.get(&t)
+            {
+                base.records.insert(t.clone(), track.clone());
+                local.records.insert(t, track.clone());
+                let lyric_key = format!("lyric:{}", text(r, "trackId"));
+                if let Some(lyric) = remote.records.get(&lyric_key) {
+                    base.records.insert(lyric_key.clone(), lyric.clone());
+                    local.records.insert(lyric_key, lyric.clone());
                 }
             }
         }
@@ -554,7 +601,7 @@ async fn sync_now_inner<R: tauri::Runtime>(
     if cfg.provider != "cloud" {
         return Err("未知的同步服务".into());
     }
-    let (initial, base) = {
+    let (initial, base, history_deletions) = {
         let c = database.0.lock().map_err(|_| "数据库正忙")?;
         storage::bind_cloud_baseline(&c, &target)?;
         let current = storage::export(&c, &cfg.uid, cfg.history)?;
@@ -569,7 +616,12 @@ async fn sync_now_inner<R: tauri::Runtime>(
             .map(|s| serde_json::from_str::<Snapshot>(&s).map_err(|_| "同步基准损坏"))
             .transpose()?
             .unwrap_or_else(|| Snapshot::empty(&cfg.uid));
-        (current, base)
+        let history_deletions = if cfg.history {
+            history_delete::pending(&c, &target)?
+        } else {
+            Default::default()
+        };
+        (current, base, history_deletions)
     };
     for _ in 0..3 {
         let response = tokio::select! {
@@ -614,11 +666,20 @@ async fn sync_now_inner<R: tauri::Runtime>(
             cloud_transport::project_lyric_bias(&mut baseline);
         }
         let mut local = initial.clone();
-        if !cfg.history {
-            preserve_history(&mut baseline, &mut local, &remote.snapshot);
+        let mut remote_projection = remote.snapshot.clone();
+        if cfg.history {
+            history_delete::merge_cloud_history(
+                &mut baseline,
+                &mut local,
+                &mut remote_projection,
+                &history_deletions,
+                remote.legacy_cloud,
+            );
+        } else {
+            preserve_history(&mut baseline, &mut local, &remote_projection);
         }
         let (mut merged, conflicts) =
-            merge(&baseline, &local, &remote.snapshot, resolution.as_deref());
+            merge(&baseline, &local, &remote_projection, resolution.as_deref());
         merged.compact(true);
         merged.restore_missing_tracks();
         merged.validate(&cfg.uid)?;
@@ -701,12 +762,18 @@ async fn sync_now_inner<R: tauri::Runtime>(
                     &initial_with_full_bias,
                 );
             }
-            let (mut final_local, post_conflicts) = merge(
-                &initial_with_full_bias,
-                &current,
-                &merged_for_device,
-                Some("local"),
-            );
+            let mut local_baseline = initial_with_full_bias.clone();
+            if cfg.history {
+                history_delete::merge_cloud_history(
+                    &mut local_baseline,
+                    &mut current,
+                    &mut merged_for_device,
+                    &history_delete::Deletions::new(),
+                    remote.legacy_cloud,
+                );
+            }
+            let (mut final_local, post_conflicts) =
+                merge(&local_baseline, &current, &merged_for_device, Some("local"));
             final_local.records.extend(local_linked.records);
             if !remote.creators {
                 final_local.records.extend(local_creators);
@@ -725,6 +792,9 @@ async fn sync_now_inner<R: tauri::Runtime>(
             }
             let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
             storage::apply_with_inferred_tracks(&c, &final_local, cfg.history, &inferred)?;
+            if !history_deletions.is_empty() {
+                history_delete::clear(&c, &target)?;
+            }
             c.execute("INSERT INTO sync_target_base(target,json) VALUES(?1,?2) ON CONFLICT(target) DO UPDATE SET json=excluded.json",params![target,serde_json::to_string(&merged).unwrap()]).map_err(|e|e.to_string())?;
             c.execute("INSERT INTO sync_info(key,value) VALUES(?1,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[format!("last_success:{target}")]).map_err(|e|e.to_string())?;
             c.execute("INSERT INTO sync_info(key,value) VALUES('active_target',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&target]).map_err(|e|e.to_string())?;
@@ -867,6 +937,69 @@ pub async fn sync_delete_cloud<R: tauri::Runtime>(
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPresence {
+    pub can_sync: bool,
+}
+/// Describe the current local sync scope without contacting the vault.
+pub(crate) fn history_presence(
+    database: &Database,
+    session: &str,
+) -> Result<HistoryPresence, String> {
+    let c = database.0.lock().map_err(|_| "数据库正忙")?;
+    history_delete::check_session(&c, session)?;
+    let cfg = config_from_connection(&c)?.unwrap_or_default();
+    Ok(HistoryPresence {
+        can_sync: history_delete::can_sync(&cfg),
+    })
+}
+/// Commit a delete under the same sync scope as the active account.
+pub(crate) async fn remove_history(
+    database: &Database,
+    state: &SyncState,
+    ids: &[String],
+    session: &str,
+) -> Result<usize, String> {
+    let _gate = state.gate.lock().await;
+    let (cfg, target) = {
+        let c = database.0.lock().map_err(|_| "数据库正忙")?;
+        history_delete::check_session(&c, session)?;
+        let cfg = config_from_connection(&c)?.unwrap_or_default();
+        if !history_delete::can_sync(&cfg) || history_delete::syncable_rows(&c, ids)?.is_empty() {
+            return history_delete::remove_local(&c, ids, session, None);
+        }
+        active(database, &cfg.uid)?;
+        let target: String = c
+            .query_row(
+                "SELECT value FROM sync_info WHERE key='active_target'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .ok_or("请先完成同步，再删除云端播放记录")?;
+        if cfg.provider == "cloud" {
+            return history_delete::remove_local(&c, ids, session, Some(&target));
+        }
+        (cfg, target)
+    };
+    engine::remove_history_cloud(database, &cfg, &target, ids, session)
+}
+
+#[cfg(any(desktop, target_os = "ios", target_os = "android", target_env = "ohos"))]
+pub(crate) fn unlink_history_in_extension_transaction(
+    c: &rusqlite::Connection,
+    id: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let cfg = config_from_connection(c)?.unwrap_or_default();
+    let ids = [id.to_owned()];
+    if history_delete::can_sync(&cfg) {
+        return Ok(None);
+    }
+    history_delete::unlink_rows(c, &ids).map(|(_, candidates)| Some(candidates))
+}
+
 #[cfg(test)]
 mod playback_gate_tests {
     #[tokio::test]
@@ -886,3 +1019,5 @@ mod playback_gate_tests {
 }
 
 pub mod import_entries;
+
+pub mod local_data;

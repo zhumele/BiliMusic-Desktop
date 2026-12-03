@@ -6,39 +6,62 @@
 //! and a per-row revision so a late or duplicate response cannot overwrite a
 //! newer login or a manual match.
 use super::error::CommandError;
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+use super::track_enrichment::{EnrichedTrack, ExternalSongFields, apply_song_fields};
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 use crate::infrastructure::database::Database;
-use crate::infrastructure::providers::netease::{NeteaseError, NeteaseProvider, QrPoll};
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+use crate::infrastructure::providers::netease::NeteaseError;
+use crate::infrastructure::providers::netease::{NeteaseProvider, QrPoll};
 use crate::infrastructure::recommendation_store::{
-    self, BindMode, NewRecommendationSong, NewSource, RecommendationBinding,
-    RecommendationDatabase, RecommendationSnapshotRecord, RecommendationSongRecord,
+    self, NewSource, RecommendationDatabase, RecommendationSnapshotRecord,
     RecommendationSourceRecord, RecommendationStoreError,
 };
-use crate::infrastructure::repositories::{
-    library::{LibraryRepository, MetadataPatch, TrackInput, TrackRecord},
-    lyrics::{LyricsRepository, SaveLyricsInput, StoredLyrics},
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+use crate::infrastructure::recommendation_store::{
+    BindMode, NewRecommendationSong, RecommendationBinding, RecommendationSongRecord,
 };
-use serde::{Deserialize, Serialize};
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+use crate::infrastructure::repositories::library::TrackInput;
+#[cfg(test)]
+use crate::infrastructure::repositories::{
+    library::{LibraryRepository, MetadataPatch},
+    lyrics::{LyricsRepository, SaveLyricsInput},
+};
+use serde::Serialize;
 use serde_json::Value;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(desktop)]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(desktop)]
+use tauri::Manager;
+use tauri::State;
+#[cfg(desktop)]
 use tauri::webview::NewWindowResponse;
-use tauri::{Manager, State};
+#[cfg(target_os = "android")]
+use tauri_plugin_android_player as native_login;
+#[cfg(target_os = "ios")]
+use tauri_plugin_ios_player as native_login;
+#[cfg(target_env = "ohos")]
+use tauri_plugin_ohos_player as native_login;
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 const MAX_SOURCE_NAME: usize = 40;
+#[cfg(desktop)]
 const NETEASE_LOGIN_LABEL: &str = "netease-login";
+#[cfg(desktop)]
 const NETEASE_LOGIN_URL: &str = "https://music.163.com/#/login";
+#[cfg(desktop)]
 const NETEASE_LOGIN_COOKIE_URL: &str = "https://music.163.com/";
+#[cfg(desktop)]
 const NETEASE_LOGIN_POLL: Duration = Duration::from_millis(500);
 const NETEASE_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Centres the QR code in the login view. Re-evaluated on every poll because
 /// the page renders its login box asynchronously; the script is idempotent and
 /// ignores anything outside a 163.com document.
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(desktop)]
 const NETEASE_LOGIN_FOCUS_SCRIPT: &str = include_str!("netease_login_focus.js");
-/// Android reuses the main webview, so the first ticks after `navigate` still
-/// report the app URL. The login page counts as unreachable only after this.
-#[cfg(any(target_os = "android", test))]
-const NETEASE_LOGIN_NAVIGATION_GRACE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct WebLoginSlot {
@@ -50,6 +73,8 @@ pub struct RecommendationState {
     database: Result<RecommendationDatabase, String>,
     provider: Result<NeteaseProvider, String>,
     web_login: Mutex<WebLoginSlot>,
+    #[cfg(any(mobile, test))]
+    web_login_cancel: tokio::sync::Notify,
 }
 
 impl RecommendationState {
@@ -58,6 +83,8 @@ impl RecommendationState {
             database: RecommendationDatabase::open(app).map_err(|error| error.to_string()),
             provider: NeteaseProvider::new().map_err(|error| error.to_string()),
             web_login: Mutex::new(WebLoginSlot::default()),
+            #[cfg(any(mobile, test))]
+            web_login_cancel: tokio::sync::Notify::new(),
         }
     }
 
@@ -104,11 +131,20 @@ impl RecommendationState {
         let mut slot = self.web_login_slot();
         if slot.active {
             slot.cancelled = true;
+            #[cfg(any(mobile, test))]
+            self.web_login_cancel.notify_one();
         }
     }
 
     fn web_login_cancelled(&self) -> bool {
         self.web_login_slot().cancelled
+    }
+
+    #[cfg(any(mobile, test))]
+    async fn wait_web_login_cancel(&self) {
+        while !self.web_login_cancelled() {
+            self.web_login_cancel.notified().await;
+        }
     }
 }
 
@@ -135,6 +171,7 @@ pub struct QrPollResponse {
     pub source: Option<RecommendationSourceRecord>,
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecommendationRefreshResponse {
@@ -221,7 +258,7 @@ pub async fn netease_qr_login_cancel(
 /// client with business code 8821 on some networks, while a real browser
 /// session works for the account and daily-recommendation endpoints.
 ///
-/// Android has its own main-webview fallback for QR login failures.
+/// Mobile presents the provider page in a separate native view.
 #[cfg(desktop)]
 #[tauri::command]
 pub async fn netease_web_login(
@@ -317,7 +354,7 @@ pub async fn netease_web_login(
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(mobile)]
 #[tauri::command]
 pub async fn netease_web_login(
     app: tauri::AppHandle,
@@ -330,99 +367,34 @@ pub async fn netease_web_login(
         return Err(CommandError::netease_login_in_progress());
     }
     let _guard = WebLoginGuard(state.inner());
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| CommandError::netease_login_window("找不到主窗口"))?;
-    // Android has no second webview, so the app page itself is replaced by the
-    // official login page and put back afterwards. The app document reloads on
-    // the way back; the frontend warns about the interrupted playback first.
-    let app_url = window.url().map_err(CommandError::netease_login_window)?;
-    let login_url = NETEASE_LOGIN_URL
-        .parse::<tauri::Url>()
-        .map_err(CommandError::netease_login_window)?;
-    let cookie_url = NETEASE_LOGIN_COOKIE_URL
-        .parse::<tauri::Url>()
-        .map_err(CommandError::netease_login_window)?;
-    window
-        .navigate(login_url)
-        .map_err(CommandError::netease_login_window)?;
-    let started = Instant::now();
-    let deadline = started + NETEASE_LOGIN_TIMEOUT;
-    let mut reached_login = false;
-    let result = loop {
-        if state.web_login_cancelled() {
-            break Err(CommandError::netease_login_cancelled());
-        }
-        let on_login_page = window.url().ok().as_ref().is_some_and(is_netease_url);
-        match app_login_tick(on_login_page, reached_login, started.elapsed()) {
-            AppLoginTick::OnPage => {
-                reached_login = true;
-                // Same as the desktop window: the mobile login page also opens
-                // with the QR code below the fold.
-                let _ = window.eval(NETEASE_LOGIN_FOCUS_SCRIPT);
-                let cookies = window
-                    .cookies_for_url(cookie_url.clone())
-                    .unwrap_or_default();
-                if let Some((music_u, csrf)) = login_credentials(&cookies) {
-                    let profile = provider.profile(&music_u, &csrf).await;
-                    if !window.url().ok().as_ref().is_some_and(is_netease_url) {
-                        break Err(CommandError::netease_login_cancelled());
-                    }
-                    break profile.map_err(CommandError::netease).and_then(|profile| {
-                        persist_web_login(state.inner(), &music_u, &csrf, &profile)
-                    });
-                }
-            }
-            AppLoginTick::Left => break Err(CommandError::netease_login_cancelled()),
-            AppLoginTick::NotLoaded => {
-                break Err(CommandError::netease_login_window("网易云登录页没有打开"));
-            }
-            AppLoginTick::Wait => {}
-        }
-        if Instant::now() >= deadline {
-            break Err(CommandError::netease_login_timeout());
-        }
-        tokio::time::sleep(NETEASE_LOGIN_POLL).await;
-    };
-    restore_app_page(&window, &app_url);
-    result
-}
-
-/// One decision per poll of the Android main-webview login. `navigate` is
-/// asynchronous, so the first ticks still report the app URL; leaving the page
-/// only counts after the login page was really reached, otherwise every
-/// attempt would cancel itself before the page loads.
-#[cfg(any(target_os = "android", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AppLoginTick {
-    OnPage,
-    Left,
-    NotLoaded,
-    Wait,
-}
-
-#[cfg(any(target_os = "android", test))]
-fn app_login_tick(on_login_page: bool, reached: bool, elapsed: Duration) -> AppLoginTick {
-    if on_login_page {
-        AppLoginTick::OnPage
-    } else if reached {
-        AppLoginTick::Left
-    } else if elapsed >= NETEASE_LOGIN_NAVIGATION_GRACE {
-        AppLoginTick::NotLoaded
-    } else {
-        AppLoginTick::Wait
+    if state.web_login_cancelled() {
+        return Err(CommandError::netease_login_cancelled());
     }
-}
-
-/// iOS and OHOS keep the generated QR code: their webviews cannot return to
-/// the app page on their own, so the main-webview login would trap the user.
-#[cfg(all(not(desktop), not(target_os = "android")))]
-#[tauri::command]
-pub async fn netease_web_login(
-    terms_accepted: bool,
-) -> Result<RecommendationSourceRecord, CommandError> {
-    require_terms(terms_accepted)?;
-    Err(CommandError::netease_login_window("当前平台请使用扫码登录"))
+    let login = native_login::netease_web_login(&app);
+    tokio::pin!(login);
+    let interrupted = tokio::select! {
+        // Queue the native presentation before responding to cancellation.
+        biased;
+        result = &mut login => {
+            let (music_u, csrf) = result
+                .map_err(CommandError::netease_login_window)?
+                .ok_or_else(CommandError::netease_login_cancelled)?;
+            if state.web_login_cancelled() {
+                return Err(CommandError::netease_login_cancelled());
+            }
+            let profile = provider
+                .profile(&music_u, &csrf)
+                .await
+                .map_err(CommandError::netease)?;
+            return persist_web_login(state.inner(), &music_u, &csrf, &profile);
+        }
+        _ = state.wait_web_login_cancel() => CommandError::netease_login_cancelled(),
+        _ = tokio::time::sleep(NETEASE_LOGIN_TIMEOUT) => CommandError::netease_login_timeout(),
+    };
+    let _ = native_login::cancel_netease_web_login(&app).await;
+    // The native bridge must deliver its reply even for a cancelled view.
+    let _ = login.await;
+    Err(interrupted)
 }
 
 #[tauri::command]
@@ -431,13 +403,16 @@ pub fn netease_web_login_cancel(
     state: State<'_, RecommendationState>,
 ) -> Result<(), CommandError> {
     state.cancel_web_login();
+    #[cfg(mobile)]
+    let _ = app;
+    #[cfg(desktop)]
     if let Some(window) = app.get_webview_window(NETEASE_LOGIN_LABEL) {
         let _ = window.close();
     }
     Ok(())
 }
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(desktop)]
 fn is_netease_url(url: &tauri::Url) -> bool {
     url.scheme() == "https"
         && url.host_str().is_some_and(|host| {
@@ -446,7 +421,7 @@ fn is_netease_url(url: &tauri::Url) -> bool {
         })
 }
 
-#[cfg(any(desktop, target_os = "android"))]
+#[cfg(desktop)]
 fn login_credentials(
     cookies: &[tauri::webview::cookie::Cookie<'static>],
 ) -> Option<(String, String)> {
@@ -467,7 +442,6 @@ fn login_credentials(
 /// Writes the freshly captured session as the device's recommendation source.
 /// Both embedded-login paths share it so the token and timestamps are created
 /// exactly once per successful login.
-#[cfg(any(desktop, target_os = "android"))]
 fn persist_web_login(
     state: &RecommendationState,
     music_u: &str,
@@ -491,16 +465,6 @@ fn persist_web_login(
         &profile.nickname,
         now,
     )
-}
-
-/// Puts the app back on screen after the main webview showed the login page.
-/// Navigating is skipped when the page never left, so a failed attempt does
-/// not reload the app and drop its in-memory state for nothing.
-#[cfg(target_os = "android")]
-fn restore_app_page(window: &tauri::WebviewWindow, app_url: &tauri::Url) {
-    if window.url().ok().as_ref() != Some(app_url) {
-        let _ = window.navigate(app_url.clone());
-    }
 }
 
 #[cfg(desktop)]
@@ -538,6 +502,37 @@ pub fn recommendation_daily(
         .map_err(CommandError::recommendation)
 }
 
+#[cfg(any(desktop, target_os = "ios", target_os = "android", target_env = "ohos"))]
+pub(super) async fn netease_account_read(
+    state: &RecommendationState,
+    source_id: &str,
+    expected_token: &str,
+    path: &str,
+    parameters: std::collections::BTreeMap<String, String>,
+) -> Result<Value, CommandError> {
+    let credentials = || {
+        let database = state.database()?;
+        let connection = database.lock().map_err(CommandError::recommendation)?;
+        let (source, music_u, csrf) =
+            recommendation_store::source_credentials(&connection, source_id)
+                .map_err(CommandError::recommendation)?
+                .ok_or_else(CommandError::recommendation_not_found)?;
+        if source.credential_token != expected_token {
+            return Err(CommandError::recommendation_source_changed());
+        }
+        Ok((music_u, csrf))
+    };
+    let (music_u, csrf) = credentials()?;
+    let response = state
+        .provider()?
+        .authenticated_form(path, &music_u, &csrf, parameters)
+        .await
+        .map_err(CommandError::netease)?;
+    credentials()?;
+    Ok(response)
+}
+
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[tauri::command]
 pub async fn recommendation_refresh(
     state: State<'_, RecommendationState>,
@@ -553,7 +548,7 @@ pub async fn recommendation_refresh(
         let (source, music_u, csrf) =
             recommendation_store::source_credentials(&connection, &source_id)
                 .map_err(CommandError::recommendation)?
-                .ok_or_else(|| CommandError::recommendation_not_found())?;
+                .ok_or_else(CommandError::recommendation_not_found)?;
         if source.credential_token != expected_token {
             return Err(CommandError::recommendation_source_changed());
         }
@@ -678,6 +673,7 @@ pub async fn recommendation_refresh(
     })
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[tauri::command]
 pub async fn recommendation_bind(
     state: State<'_, RecommendationState>,
@@ -690,16 +686,19 @@ pub async fn recommendation_bind(
 ) -> Result<RecommendationSongRecord, CommandError> {
     bind_song(
         state.inner(),
-        &source_id,
-        &day,
-        &song_id,
-        track,
-        expected_entry_revision,
-        &expected_token,
-        BindMode::Automatic,
+        BindSongRequest {
+            source_id: &source_id,
+            day: &day,
+            song_id: &song_id,
+            track,
+            expected_entry_revision,
+            expected_token: &expected_token,
+            mode: BindMode::Automatic,
+        },
     )
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[tauri::command]
 pub async fn recommendation_bind_manual(
     state: State<'_, RecommendationState>,
@@ -712,17 +711,20 @@ pub async fn recommendation_bind_manual(
 ) -> Result<RecommendationSongRecord, CommandError> {
     bind_song(
         state.inner(),
-        &source_id,
-        &day,
-        &song_id,
-        track,
-        expected_entry_revision,
-        &expected_token,
-        BindMode::Manual,
+        BindSongRequest {
+            source_id: &source_id,
+            day: &day,
+            song_id: &song_id,
+            track,
+            expected_entry_revision,
+            expected_token: &expected_token,
+            mode: BindMode::Manual,
+        },
     )
 }
 
-#[derive(Deserialize)]
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+#[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecommendationBindingRef {
     source_id: String,
@@ -731,28 +733,23 @@ struct RecommendationBindingRef {
     entry_revision: i64,
 }
 
-#[derive(Deserialize)]
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+#[derive(serde::Deserialize)]
 pub struct PrepareRecommendationTrack {
     track: TrackInput,
     reference: RecommendationBindingRef,
 }
 
-#[derive(Serialize)]
-pub struct PreparedRecommendationTrack {
-    track: TrackRecord,
-    lyrics: Option<StoredLyrics>,
-    changed: bool,
-}
-
 /// Materialize the catalog identity before a recommendation enters the player
 /// or library. The lyric body is filled by the standard selected-lyrics cache.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[tauri::command]
 pub fn recommendation_prepare_tracks(
     state: State<'_, RecommendationState>,
     library: State<'_, Database>,
     expected_account_session: String,
     bindings: Vec<PrepareRecommendationTrack>,
-) -> Result<Vec<PreparedRecommendationTrack>, CommandError> {
+) -> Result<Vec<EnrichedTrack>, CommandError> {
     let recommendations = state
         .database()?
         .lock()
@@ -768,11 +765,12 @@ pub fn recommendation_prepare_tracks(
     Ok(results)
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn prepare_track(
     recommendations: &rusqlite::Connection,
     library: &rusqlite::Connection,
     binding: PrepareRecommendationTrack,
-) -> Result<PreparedRecommendationTrack, CommandError> {
+) -> Result<EnrichedTrack, CommandError> {
     let PrepareRecommendationTrack { track, reference } = binding;
     super::commands::validate_track(&track)?;
     let song = recommendation_store::get_song(
@@ -793,110 +791,132 @@ fn prepare_track(
     apply_song(library, &track, song)
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn apply_song(
     library: &rusqlite::Connection,
     input: &TrackInput,
     song: RecommendationSongRecord,
-) -> Result<PreparedRecommendationTrack, CommandError> {
-    use super::batch_matching::{has_override, protected_lyrics, validate_metadata};
-
-    let id = &input.id;
-    let existing = LibraryRepository::get(library, id).map_err(CommandError::database)?;
-    let selection = LyricsRepository::get(library, id).map_err(CommandError::database)?;
-    if let Some(track) = existing {
-        if has_override(library, id).map_err(CommandError::database)?
-            || selection.as_ref().is_some_and(protected_lyrics)
-        {
-            return Ok(PreparedRecommendationTrack {
-                track,
-                lyrics: None,
-                changed: false,
-            });
-        }
-    } else {
-        LibraryRepository::upsert_source(library, input).map_err(CommandError::database)?;
-    }
-    let artists = song
-        .artists
-        .iter()
-        .map(|artist| artist.trim())
-        .filter(|artist| !artist.is_empty())
-        .collect::<Vec<_>>()
-        .join(" / ");
-    let metadata = MetadataPatch {
-        title: song.title,
-        artist: (!artists.is_empty()).then_some(artists),
-        album: song.album.filter(|album| !album.trim().is_empty()),
-        cover_url: song.cover_url.filter(|cover| !cover.trim().is_empty()),
-    };
-    validate_metadata(&metadata)?;
-    let track = LibraryRepository::update_metadata(library, id, &metadata)
-        .map_err(CommandError::database)?;
-    let same_recording_length = song.duration_seconds.is_none_or(|length| {
-        length <= 0.0
-            || track.duration_seconds == 0
-            || (length - track.duration_seconds as f64).abs() <= (length * 0.08).max(15.0)
-    });
-    let has_lyric_id = song.netease_song_id.parse::<i64>().is_ok_and(|id| id > 0);
-    let lyrics = if same_recording_length
-        && has_lyric_id
-        && !selection.as_ref().is_some_and(|lyric| {
-            lyric.provider == "netease" && lyric.provider_lyric_id == song.netease_song_id
-        }) {
-        Some(
-            LyricsRepository::save(
-                library,
-                id,
-                &SaveLyricsInput {
-                    provider: "netease".into(),
-                    provider_lyric_id: song.netease_song_id,
-                    raw_text: String::new(),
-                    parsed_json: "[]".into(),
-                },
-                false,
-            )
-            .map_err(CommandError::database)?,
-        )
-    } else {
-        None
-    };
-    Ok(PreparedRecommendationTrack {
-        track,
-        lyrics,
-        changed: true,
-    })
+) -> Result<EnrichedTrack, CommandError> {
+    apply_song_fields(
+        library,
+        input,
+        ExternalSongFields {
+            provider: "netease".into(),
+            song_id: song.netease_song_id,
+            title: song.title,
+            artists: song.artists,
+            album: song.album,
+            cover_url: song.cover_url,
+            duration_seconds: song.duration_seconds,
+        },
+        true,
+        true,
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bind_song(
-    state: &RecommendationState,
-    source_id: &str,
-    day: &str,
-    song_id: &str,
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+struct BindSongRequest<'a> {
+    source_id: &'a str,
+    day: &'a str,
+    song_id: &'a str,
     track: Value,
     expected_entry_revision: i64,
-    expected_token: &str,
+    expected_token: &'a str,
     mode: BindMode,
+}
+
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+fn bind_song(
+    state: &RecommendationState,
+    request: BindSongRequest<'_>,
 ) -> Result<RecommendationSongRecord, CommandError> {
+    let BindSongRequest {
+        source_id,
+        day,
+        song_id,
+        track,
+        expected_entry_revision,
+        expected_token,
+        mode,
+    } = request;
     validate_day(day)?;
     let binding = binding_from_track(track)?;
     let database = state.database()?;
     let mut connection = database.lock().map_err(CommandError::recommendation)?;
     recommendation_store::bind(
         &mut connection,
-        source_id,
-        day,
-        song_id,
-        &binding,
-        mode,
-        expected_entry_revision,
-        expected_token,
-        now_millis(),
+        recommendation_store::BindRequest {
+            source_id,
+            day,
+            netease_song_id: song_id,
+            binding: &binding,
+            mode,
+            expected_entry_revision,
+            expected_token,
+            now: now_millis(),
+        },
     )
     .map_err(CommandError::recommendation)
 }
 
+/// Arguments for [`recommendation_match_fail_v2`].
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecommendationMatchFailRequest {
+    pub source_id: String,
+    pub day: String,
+    pub song_id: String,
+    pub match_state: String,
+    pub error_code: Option<String>,
+    pub retry_at: Option<i64>,
+    pub expected_entry_revision: i64,
+    pub expected_token: String,
+}
+
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[tauri::command]
+pub fn recommendation_match_fail_v2(
+    state: State<'_, RecommendationState>,
+    request: RecommendationMatchFailRequest,
+) -> Result<RecommendationSongRecord, CommandError> {
+    let RecommendationMatchFailRequest {
+        source_id,
+        day,
+        song_id,
+        match_state,
+        error_code,
+        retry_at,
+        expected_entry_revision,
+        expected_token,
+    } = request;
+    validate_day(&day)?;
+    let database = state.database()?;
+    let mut connection = database.lock().map_err(CommandError::recommendation)?;
+    recommendation_store::mark_match_failed(
+        &mut connection,
+        recommendation_store::MatchFailedRequest {
+            source_id: &source_id,
+            day: &day,
+            netease_song_id: &song_id,
+            state: &match_state,
+            error_code: error_code.as_deref(),
+            retry_at,
+            expected_entry_revision,
+            expected_token: &expected_token,
+        },
+    )
+    .map_err(CommandError::recommendation)
+}
+
+/// Deprecated flat-argument form of [`recommendation_match_fail_v2`], kept for
+/// plugin and older frontend builds. New callers must use the `_v2` command.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "deprecated flat IPC shim; use recommendation_match_fail_v2"
+)]
 pub fn recommendation_match_fail(
     state: State<'_, RecommendationState>,
     source_id: String,
@@ -908,23 +928,25 @@ pub fn recommendation_match_fail(
     expected_entry_revision: i64,
     expected_token: String,
 ) -> Result<RecommendationSongRecord, CommandError> {
-    validate_day(&day)?;
-    let database = state.database()?;
-    let mut connection = database.lock().map_err(CommandError::recommendation)?;
-    recommendation_store::mark_match_failed(
-        &mut connection,
-        &source_id,
-        &day,
-        &song_id,
-        &match_state,
-        error_code.as_deref(),
-        retry_at,
-        expected_entry_revision,
-        &expected_token,
+    eprintln!(
+        "[deprecated] recommendation_match_fail is deprecated; use recommendation_match_fail_v2 with a request object"
+    );
+    recommendation_match_fail_v2(
+        state,
+        RecommendationMatchFailRequest {
+            source_id,
+            day,
+            song_id,
+            match_state,
+            error_code,
+            retry_at,
+            expected_entry_revision,
+            expected_token,
+        },
     )
-    .map_err(CommandError::recommendation)
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[tauri::command]
 pub fn recommendation_match_reset(
     state: State<'_, RecommendationState>,
@@ -939,6 +961,7 @@ pub fn recommendation_match_reset(
         .map_err(CommandError::recommendation)
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[tauri::command]
 pub fn recommendation_source_rename(
     state: State<'_, RecommendationState>,
@@ -959,6 +982,7 @@ pub fn recommendation_source_rename(
     .map_err(CommandError::recommendation)
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[tauri::command]
 pub fn recommendation_source_remove(
     state: State<'_, RecommendationState>,
@@ -971,6 +995,7 @@ pub fn recommendation_source_remove(
         .map_err(CommandError::recommendation)
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[tauri::command]
 pub fn recommendation_clear_all(
     state: State<'_, RecommendationState>,
@@ -1007,13 +1032,15 @@ fn create_or_update_source(
     {
         return recommendation_store::update_credentials(
             connection,
-            &existing.id,
-            nickname,
-            &default_name,
-            music_u,
-            csrf,
-            token,
-            now,
+            recommendation_store::CredentialUpdate {
+                id: &existing.id,
+                nickname,
+                default_name: &default_name,
+                cookie: music_u,
+                csrf,
+                credential_token: token,
+                now,
+            },
         )
         .map_err(CommandError::recommendation);
     }
@@ -1041,13 +1068,15 @@ fn create_or_update_source(
                     .ok_or_else(CommandError::recommendation_not_found)?;
             recommendation_store::update_credentials(
                 connection,
-                &existing.id,
-                nickname,
-                &default_name,
-                music_u,
-                csrf,
-                token,
-                now,
+                recommendation_store::CredentialUpdate {
+                    id: &existing.id,
+                    nickname,
+                    default_name: &default_name,
+                    cookie: music_u,
+                    csrf,
+                    credential_token: token,
+                    now,
+                },
             )
             .map_err(CommandError::recommendation)
         }
@@ -1057,6 +1086,7 @@ fn create_or_update_source(
 
 /// Best-effort release of the refresh lease for paths that end without a
 /// terminal refresh state.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn release_refresh(state: &RecommendationState, source_id: &str, expected_token: &str) {
     let Ok(database) = state.database() else {
         return;
@@ -1077,6 +1107,7 @@ fn release_refresh(state: &RecommendationState, source_id: &str, expected_token:
 
 /// Source state persisted when a daily refresh fails. Pure so the mapping the
 /// frontend branches on is covered without a database or network.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn refresh_failure_state(
     error: &NeteaseError,
 ) -> (&'static str, Option<&'static str>, Option<u64>) {
@@ -1102,6 +1133,7 @@ fn refresh_failure_state(
     }
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn record_refresh_failure(
     state: &RecommendationState,
     source_id: &str,
@@ -1135,6 +1167,7 @@ fn default_source_name(nickname: &str) -> String {
     }
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn validate_source_name(name: &str) -> Result<String, CommandError> {
     let name = name.trim();
     if name.is_empty() {
@@ -1171,6 +1204,7 @@ fn validate_day(day: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn binding_from_track(track: Value) -> Result<RecommendationBinding, CommandError> {
     let track_id = track["id"]
         .as_str()
@@ -1198,6 +1232,7 @@ fn binding_from_track(track: Value) -> Result<RecommendationBinding, CommandErro
     })
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn valid_bvid(bvid: &str) -> bool {
     bvid.len() == 12
         && bvid.starts_with("BV")
@@ -1263,19 +1298,21 @@ mod tests {
         .unwrap();
         let bound = recommendation_store::bind(
             recommendations,
-            "source",
-            "2026-11-27",
-            "42",
-            &RecommendationBinding {
-                track_id: track.id.clone(),
-                bvid: track.bvid.clone(),
-                cid: track.cid,
-                track: json!({}),
+            recommendation_store::BindRequest {
+                source_id: "source",
+                day: "2026-11-27",
+                netease_song_id: "42",
+                binding: &RecommendationBinding {
+                    track_id: track.id.clone(),
+                    bvid: track.bvid.clone(),
+                    cid: track.cid,
+                    track: json!({}),
+                },
+                mode: BindMode::Automatic,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 2,
             },
-            BindMode::Automatic,
-            0,
-            "token",
-            2,
         )
         .unwrap();
         PrepareRecommendationTrack {
@@ -1353,21 +1390,62 @@ mod tests {
             }
             let result = prepare_track(&recommendations, &library, binding).unwrap();
             assert!(result.lyrics.is_none());
-            assert_eq!(result.changed, !manual);
-            assert_eq!(
-                result.track.title,
-                if manual {
-                    "分 P 标题"
-                } else {
-                    "推荐歌名"
-                }
-            );
+            assert!(result.changed);
+            assert_eq!(result.track.title, "推荐歌名");
             let stored = LyricsRepository::get(&library, &id).unwrap();
             assert_eq!(
                 stored.as_ref().map(|lyric| lyric.provider.as_str()),
                 manual.then_some("local")
             );
         }
+    }
+
+    #[test]
+    fn recommendation_can_match_lyrics_without_replacing_edited_metadata() {
+        let mut library = Connection::open_in_memory().unwrap();
+        let mut recommendations = Connection::open_in_memory().unwrap();
+        let binding = matched_song(&library, &mut recommendations);
+        LibraryRepository::upsert(&mut library, &binding.track).unwrap();
+        LibraryRepository::update_metadata(
+            &library,
+            &binding.track.id,
+            &MetadataPatch {
+                title: "用户修改的歌名".into(),
+                artist: Some("用户修改的歌手".into()),
+                album: None,
+                cover_url: None,
+            },
+        )
+        .unwrap();
+        let result = prepare_track(&recommendations, &library, binding).unwrap();
+        assert_eq!(result.track.title, "用户修改的歌名");
+        assert_eq!(result.track.artist.as_deref(), Some("用户修改的歌手"));
+        assert_eq!(result.lyrics.unwrap().provider_lyric_id, "42");
+    }
+
+    #[test]
+    fn malformed_provider_metadata_keeps_the_video_playable_and_the_exact_lyric_available() {
+        let library = Connection::open_in_memory().unwrap();
+        let mut recommendations = Connection::open_in_memory().unwrap();
+        let binding = matched_song(&library, &mut recommendations);
+        let result = apply_song_fields(
+            &library,
+            &binding.track,
+            ExternalSongFields {
+                provider: "netease".into(),
+                song_id: "42".into(),
+                title: "字".repeat(1001),
+                artists: vec![],
+                album: None,
+                cover_url: None,
+                duration_seconds: Some(183.0),
+            },
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(result.track.title, "分 P 标题");
+        assert_eq!(result.lyrics.unwrap().provider_lyric_id, "42");
     }
 
     #[test]
@@ -1456,31 +1534,6 @@ mod tests {
     }
 
     #[test]
-    fn app_login_ignores_the_pre_navigation_url_but_detects_leaving_the_page() {
-        // `navigate` returns before the page loads, so the tick that runs right
-        // after it still reports the app URL; cancelling there would abort
-        // every Android login before the login page had a chance to open.
-        assert_eq!(
-            app_login_tick(false, false, Duration::from_millis(500)),
-            AppLoginTick::Wait
-        );
-        assert_eq!(
-            app_login_tick(true, false, Duration::from_millis(500)),
-            AppLoginTick::OnPage
-        );
-        // Once the official page was reached, the back button is a cancel.
-        assert_eq!(
-            app_login_tick(false, true, Duration::from_secs(20)),
-            AppLoginTick::Left
-        );
-        // A page that never opens fails instead of waiting out the full timeout.
-        assert_eq!(
-            app_login_tick(false, false, NETEASE_LOGIN_NAVIGATION_GRACE),
-            AppLoginTick::NotLoaded
-        );
-    }
-
-    #[test]
     fn web_login_waits_for_music_u_instead_of_any_page_cookie() {
         use tauri::webview::cookie::Cookie;
         let cookies = vec![
@@ -1494,5 +1547,27 @@ mod tests {
         );
         assert_eq!(login_credentials(&cookies[..2]), None);
         assert_eq!(login_credentials(&[Cookie::new("MUSIC_U", " ")]), None);
+    }
+
+    #[test]
+    fn mobile_web_login_keeps_cancellation_until_the_view_has_closed() {
+        use futures_util::FutureExt;
+
+        let state = RecommendationState {
+            database: Err(String::new()),
+            provider: Err(String::new()),
+            web_login: Mutex::default(),
+            web_login_cancel: tokio::sync::Notify::new(),
+        };
+        assert!(state.begin_web_login());
+        assert!(state.wait_web_login_cancel().now_or_never().is_none());
+
+        state.cancel_web_login();
+        assert!(state.wait_web_login_cancel().now_or_never().is_some());
+        assert!(!state.begin_web_login());
+
+        state.finish_web_login();
+        assert!(state.begin_web_login());
+        assert!(state.wait_web_login_cancel().now_or_never().is_none());
     }
 }

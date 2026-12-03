@@ -32,6 +32,493 @@ pub struct PlaylistRecord {
     pub bili_folder_id: Option<i64>,
 }
 
+pub struct PlaylistRepository;
+
+impl PlaylistRepository {
+    pub fn create(
+        connection: &Connection,
+        id: &str,
+        name: &str,
+    ) -> rusqlite::Result<PlaylistRecord> {
+        Self::ensure_custom(id)?;
+        connection.execute(
+            "INSERT INTO playlists(id,name,created_at) VALUES (?1,?2,strftime('%Y-%m-%d %H:%M:%f','now'))",
+            params![id, name.trim()],
+        )?;
+        Self::get(connection, id)
+    }
+
+    pub fn list(connection: &Connection) -> rusqlite::Result<Vec<PlaylistRecord>> {
+        let mut statement = connection.prepare(&format!("SELECT p.id,p.name,p.description,{PLAYLIST_COVER},COUNT(i.track_id),COALESCE((julianday(p.created_at)-2440587.5)*86400,0),p.cover_url FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id=p.id AND i.track_id IN (SELECT t.id FROM tracks t JOIN source_items s ON s.id=t.source_item_id WHERE s.provider='bilibili') GROUP BY p.id ORDER BY p.created_at DESC,p.rowid DESC"))?;
+        let mut playlists = vec![Self::get(connection, FAVORITES_PLAYLIST_ID)?];
+        playlists.extend(
+            statement
+                .query_map([], |row| Self::map_with_ordered_cover(connection, row))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+        Ok(playlists)
+    }
+
+    pub fn get(connection: &Connection, id: &str) -> rusqlite::Result<PlaylistRecord> {
+        if id == FAVORITES_PLAYLIST_ID {
+            return Ok(PlaylistRecord {
+                id: id.into(),
+                name: "我喜欢".into(),
+                description: "点击红心收藏的歌曲 · 默认歌单".into(),
+                cover_url: connection.query_row(
+                    &format!("{FAVORITE_ORDER_CTE} SELECT (SELECT NULLIF(COALESCE(m.cover_url,t.cover_url),'') FROM favorites f JOIN tracks t ON t.id=f.track_id JOIN source_items s ON s.id=t.source_item_id AND s.provider='bilibili' LEFT JOIN metadata_overrides m ON m.track_id=t.id {FAVORITE_ORDER_JOIN} {FAVORITE_ORDER} LIMIT 1)"),
+                    [favorite_order::positions(connection)?],
+                    |row| row.get(0),
+                )?,
+                track_count: connection
+                    .query_row("SELECT COUNT(*) FROM favorites f JOIN tracks t ON t.id=f.track_id JOIN source_items s ON s.id=t.source_item_id WHERE s.provider='bilibili'", [], |row| row.get(0))?,
+                is_system: true,
+                added_at: 0.0,
+                bili_folder_id: None,
+            });
+        }
+        connection.query_row(&format!("SELECT p.id,p.name,p.description,{PLAYLIST_COVER},COUNT(i.track_id),COALESCE((julianday(p.created_at)-2440587.5)*86400,0),p.cover_url FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id=p.id AND i.track_id IN (SELECT t.id FROM tracks t JOIN source_items s ON s.id=t.source_item_id WHERE s.provider='bilibili') WHERE p.id=?1 GROUP BY p.id"), params![id], |row| Self::map_with_ordered_cover(connection, row))
+    }
+
+    fn map_with_ordered_cover(
+        connection: &Connection,
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<PlaylistRecord> {
+        let mut playlist = Self::map_row(row)?;
+        let cover: Option<String> = row.get(6)?;
+        if playlist.id.starts_with("import:")
+            && cover.as_deref().is_none_or(str::is_empty)
+            && let Some(order) = playlist_order::positions(connection, &playlist.id)?
+        {
+            playlist.cover_url = Self::custom_tracks(connection, &playlist.id, Some(&order))?
+                .into_iter()
+                .next()
+                .and_then(|track| track.cover_url.filter(|url| !url.is_empty()));
+        }
+        Ok(playlist)
+    }
+
+    pub fn tracks(connection: &Connection, id: &str) -> rusqlite::Result<Vec<TrackRecord>> {
+        if id == FAVORITES_PLAYLIST_ID {
+            let mut statement = connection.prepare(&format!(
+                "{FAVORITE_ORDER_CTE} {} {FAVORITE_ORDER_JOIN} WHERE f.track_id IS NOT NULL {FAVORITE_ORDER}",
+                LibraryRepository::select_sql()
+            ))?;
+            return statement
+                .query_map(
+                    [favorite_order::positions(connection)?],
+                    LibraryRepository::map_row,
+                )?
+                .collect();
+        }
+        let order = if id.starts_with("import:") {
+            playlist_order::positions(connection, id)?
+        } else {
+            None
+        };
+        Self::custom_tracks(connection, id, order.as_deref())
+    }
+
+    fn custom_tracks(
+        connection: &Connection,
+        id: &str,
+        order: Option<&[String]>,
+    ) -> rusqlite::Result<Vec<TrackRecord>> {
+        let mut statement = connection.prepare(&format!("{} JOIN playlist_items pi ON pi.track_id=t.id WHERE pi.playlist_id=?1 ORDER BY pi.position,CASE WHEN pi.playlist_id NOT LIKE 'import:%' THEN pi.track_id END,pi.created_at DESC,pi.rowid DESC", LibraryRepository::select_sql()))?;
+        let mut tracks = statement
+            .query_map(params![id], LibraryRepository::map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some(order) = order {
+            let entries = imported_entries::entry_ids_by_track(connection, id)
+                .map_err(rusqlite::Error::InvalidParameterName)?;
+            let ranks: HashMap<_, _> = order
+                .iter()
+                .enumerate()
+                .map(|(rank, id)| (id, rank))
+                .collect();
+            let mut ranked_slots: Vec<_> = tracks
+                .iter()
+                .enumerate()
+                .filter_map(|(index, track)| {
+                    ranks
+                        .get(entries.get(&track.id).unwrap_or(&track.id))
+                        .map(|rank| (index, *rank))
+                })
+                .collect();
+            // Keep songs matched or added since the last edit in their usual slots.
+            let slots = ranked_slots
+                .iter()
+                .map(|&(index, _)| index)
+                .collect::<Vec<_>>();
+            ranked_slots.sort_unstable_by_key(|&(_, rank)| rank);
+            let ranked = ranked_slots
+                .into_iter()
+                .map(|(index, _)| tracks[index].clone())
+                .collect::<Vec<_>>();
+            for (slot, track) in slots.into_iter().zip(ranked) {
+                tracks[slot] = track;
+            }
+        }
+        Ok(tracks)
+    }
+
+    pub fn reorder(
+        connection: &mut Connection,
+        root: &Path,
+        playlist_id: &str,
+        expected: &[String],
+        ordered: &[String],
+    ) -> rusqlite::Result<bool> {
+        let tx = connection.transaction()?;
+        let changed = Self::reorder_in_transaction(&tx, root, playlist_id, expected, ordered)?;
+        if changed {
+            tx.commit()?;
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn reorder_in_transaction(
+        tx: &Connection,
+        root: &Path,
+        playlist_id: &str,
+        expected: &[String],
+        ordered: &[String],
+    ) -> rusqlite::Result<bool> {
+        let current = Self::tracks(tx, playlist_id)?;
+        if !current.iter().map(|track| &track.id).eq(expected)
+            || expected.iter().collect::<std::collections::BTreeSet<_>>()
+                != ordered.iter().collect()
+            || expected.len() != ordered.len()
+        {
+            return Ok(false);
+        }
+        let favorite = playlist_id == FAVORITES_PLAYLIST_ID;
+        if favorite {
+            favorite_order::save(tx, root, ordered)?;
+        } else if expected != ordered {
+            if playlist_id.starts_with("import:") && imported_entries::has_entries(tx, playlist_id)?
+            {
+                let entries = imported_entries::entry_ids_by_track(tx, playlist_id)
+                    .map_err(rusqlite::Error::InvalidParameterName)?;
+                let order = ordered
+                    .iter()
+                    .map(|id| entries.get(id).unwrap_or(id).clone())
+                    .collect::<Vec<_>>();
+                playlist_order::save(tx, root, playlist_id, &order)?;
+            } else {
+                let mut update = tx.prepare(
+                    "UPDATE playlist_items SET position=?3 WHERE playlist_id=?1 AND track_id=?2 AND position<>?3",
+                )?;
+                for (index, id) in ordered.iter().enumerate() {
+                    update.execute(params![playlist_id, id, index as i64])?;
+                }
+            }
+        }
+        super::list_preferences::init(tx)?;
+        super::list_preferences::save_in_transaction(
+            tx,
+            &[super::list_preferences::Preference {
+                entity: if favorite {
+                    "view:favorites".into()
+                } else {
+                    format!("playlist:{playlist_id}")
+                },
+                display_rank: None,
+                sort_rule: Some("source:asc".into()),
+            }],
+        )
+        .map_err(rusqlite::Error::InvalidParameterName)?;
+        Ok(true)
+    }
+
+    pub fn replace_video(
+        connection: &mut Connection,
+        root: &Path,
+        playlist_id: &str,
+        previous: &str,
+        track: &super::library::TrackInput,
+        keep_existing: Option<bool>,
+    ) -> rusqlite::Result<Option<&'static str>> {
+        let favorite = playlist_id == FAVORITES_PLAYLIST_ID;
+        let tx = connection.transaction()?;
+        if !favorite && super::imported_entries::owned(&tx, playlist_id, previous)? {
+            return Ok(Some("imported"));
+        }
+        let exists = |id: &str| {
+            if favorite {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM favorites WHERE track_id=?1)",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )
+            } else {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM playlist_items WHERE playlist_id=?1 AND track_id=?2)",
+                    params![playlist_id, id],
+                    |row| row.get::<_, bool>(0),
+                )
+            }
+        };
+        if !exists(previous)? {
+            return Ok(Some("changed"));
+        }
+        if track.id == previous {
+            return Ok(None);
+        }
+        let already_present = exists(&track.id)?;
+        if already_present && keep_existing.is_none() {
+            return Ok(Some("duplicate"));
+        }
+        if !already_present && keep_existing.is_some() {
+            return Ok(Some("changed"));
+        }
+        let move_to_previous = keep_existing != Some(true);
+        if favorite {
+            let positions = Self::tracks(&tx, playlist_id)?
+                .into_iter()
+                .filter_map(|item| {
+                    if item.id == previous {
+                        move_to_previous.then(|| track.id.clone())
+                    } else if move_to_previous && item.id == track.id {
+                        None
+                    } else {
+                        Some(item.id)
+                    }
+                })
+                .collect::<Vec<_>>();
+            favorite_order::save(&tx, root, &positions)?;
+        }
+        if already_present && keep_existing == Some(false) {
+            // The competing track takes the original slot, so keep its edits.
+            Self::unlink_track(&tx, playlist_id, &track.id)?;
+        }
+        if move_to_previous
+            && playlist_id.starts_with("import:")
+            && let Some(order) = playlist_order::positions(&tx, playlist_id)?
+            && order.iter().any(|key| key == previous || key == &track.id)
+        {
+            let order = order
+                .into_iter()
+                .filter_map(|key| {
+                    if key == previous {
+                        Some(track.id.clone())
+                    } else {
+                        (key != track.id).then_some(key)
+                    }
+                })
+                .collect::<Vec<_>>();
+            playlist_order::save(&tx, root, playlist_id, &order)?;
+        }
+        if move_to_previous {
+            LibraryRepository::upsert_source(&tx, track)?;
+            if favorite {
+                tx.execute(
+                    "UPDATE favorites SET track_id=?2 WHERE track_id=?1",
+                    params![previous, track.id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE playlist_items SET track_id=?3 WHERE playlist_id=?1 AND track_id=?2",
+                    params![playlist_id, previous, track.id],
+                )?;
+            }
+        } else {
+            Self::unlink_track(&tx, playlist_id, previous)?;
+        }
+        super::track_cleanup::collect_unreferenced(&tx, &[previous.to_owned()])?;
+        if !favorite {
+            tx.execute(
+                "UPDATE playlists SET updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+                [playlist_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(None)
+    }
+
+    pub fn add_track(
+        connection: &Connection,
+        playlist_id: &str,
+        track_id: &str,
+    ) -> rusqlite::Result<()> {
+        Self::add_tracks(connection, playlist_id, &[track_id.to_owned()], false)
+    }
+
+    pub fn add_tracks(
+        connection: &Connection,
+        playlist_id: &str,
+        track_ids: &[String],
+        append: bool,
+    ) -> rusqlite::Result<()> {
+        let tx = connection.unchecked_transaction()?;
+        Self::add_tracks_in_transaction(&tx, playlist_id, track_ids, append)?;
+        tx.commit()
+    }
+
+    pub(crate) fn add_tracks_in_transaction(
+        tx: &Connection,
+        playlist_id: &str,
+        track_ids: &[String],
+        append: bool,
+    ) -> rusqlite::Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        let ids = track_ids
+            .iter()
+            .filter(|id| seen.insert(id.as_str()))
+            .collect::<Vec<_>>();
+        if playlist_id == FAVORITES_PLAYLIST_ID {
+            // An explicit add brings the selected batch to the front. The key stays unique.
+            for id in ids.into_iter().rev() {
+                tx.execute("DELETE FROM favorites WHERE track_id=?1", [id])?;
+                LibraryRepository::set_favorite(tx, id, true)?;
+            }
+        } else if !ids.is_empty() {
+            let start: i64 = if append {
+                tx.query_row(
+                    "SELECT COALESCE(MAX(position)+1,0) FROM playlist_items WHERE playlist_id=?1",
+                    [playlist_id],
+                    |r| r.get(0),
+                )?
+            } else {
+                tx.execute(
+                    "UPDATE playlist_items SET position=position+?2 WHERE playlist_id=?1",
+                    params![playlist_id, ids.len() as i64],
+                )?;
+                0
+            };
+            for (index, id) in ids.into_iter().enumerate() {
+                let position = start + index as i64;
+                if append {
+                    tx.execute(
+                        "INSERT INTO playlist_items(playlist_id,track_id,position,created_at)
+                         VALUES(?1,?2,?3,strftime('%Y-%m-%d %H:%M:%f','now')) ON CONFLICT DO NOTHING",
+                        params![playlist_id, id, position],
+                    )?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO playlist_items(playlist_id,track_id,position,created_at)
+                         VALUES(?1,?2,?3,strftime('%Y-%m-%d %H:%M:%f','now'))
+                         ON CONFLICT(playlist_id,track_id) DO UPDATE SET position=excluded.position, created_at=excluded.created_at",
+                        params![playlist_id, id, position],
+                    )?;
+                }
+            }
+            tx.execute(
+                "UPDATE playlists SET updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+                [playlist_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_track(
+        connection: &Connection,
+        playlist_id: &str,
+        track_id: &str,
+    ) -> rusqlite::Result<()> {
+        if playlist_id == FAVORITES_PLAYLIST_ID {
+            return LibraryRepository::set_favorite(connection, track_id, false);
+        }
+        connection.execute_batch("SAVEPOINT playlist_remove")?;
+        let result = (|| {
+            if Self::unlink_track(connection, playlist_id, track_id)? > 0 {
+                super::track_cleanup::collect_unreferenced(connection, &[track_id.to_owned()])?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => connection.execute_batch("RELEASE playlist_remove"),
+            Err(e) => {
+                let _ = connection
+                    .execute_batch("ROLLBACK TO playlist_remove; RELEASE playlist_remove");
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn unlink_track(
+        connection: &Connection,
+        playlist_id: &str,
+        track: &str,
+    ) -> rusqlite::Result<usize> {
+        if playlist_id == FAVORITES_PLAYLIST_ID {
+            return connection.execute("DELETE FROM favorites WHERE track_id=?1", [track]);
+        }
+        super::imported_entries::remove(connection, playlist_id, Some(track))
+            .map_err(rusqlite::Error::InvalidParameterName)?;
+        let removed = connection.execute(
+            "DELETE FROM playlist_items WHERE playlist_id=?1 AND track_id=?2",
+            params![playlist_id, track],
+        )?;
+        connection.execute(
+            "UPDATE playlists SET updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+            [playlist_id],
+        )?;
+        Ok(removed)
+    }
+
+    pub fn delete(connection: &Connection, id: &str) -> rusqlite::Result<()> {
+        Self::ensure_custom(id)?;
+        connection.execute_batch("SAVEPOINT playlist_delete")?;
+        let result = (|| {
+            let candidates = Self::unlink_playlist(connection, id)?;
+            super::track_cleanup::collect_unreferenced(connection, &candidates)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => connection.execute_batch("RELEASE playlist_delete"),
+            Err(e) => {
+                let _ = connection
+                    .execute_batch("ROLLBACK TO playlist_delete; RELEASE playlist_delete");
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn unlink_playlist(
+        connection: &Connection,
+        id: &str,
+    ) -> rusqlite::Result<Vec<String>> {
+        Self::ensure_custom(id)?;
+        let candidates = super::track_cleanup::playlist_candidates(connection, id)?;
+        super::imported_entries::remove(connection, id, None)
+            .map_err(rusqlite::Error::InvalidParameterName)?;
+        connection.execute("DELETE FROM playlists WHERE id=?1", [id])?;
+        Ok(candidates)
+    }
+
+    pub fn rename(connection: &Connection, id: &str, name: &str) -> rusqlite::Result<()> {
+        Self::ensure_custom(id)?;
+        connection.execute(
+            "UPDATE playlists SET name=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?1",
+            params![id, name.trim()],
+        )?;
+        Ok(())
+    }
+
+    fn ensure_custom(id: &str) -> rusqlite::Result<()> {
+        if id == FAVORITES_PLAYLIST_ID {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "默认歌单不能删除或重命名".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistRecord> {
+        Ok(PlaylistRecord {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            description: row.get(2)?,
+            cover_url: row.get(3)?,
+            track_count: row.get(4)?,
+            is_system: false,
+            added_at: row.get(5)?,
+            bili_folder_id: None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,443 +837,5 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-    }
-}
-
-pub struct PlaylistRepository;
-
-impl PlaylistRepository {
-    pub fn create(
-        connection: &Connection,
-        id: &str,
-        name: &str,
-    ) -> rusqlite::Result<PlaylistRecord> {
-        Self::ensure_custom(id)?;
-        connection.execute(
-            "INSERT INTO playlists(id,name,created_at) VALUES (?1,?2,strftime('%Y-%m-%d %H:%M:%f','now'))",
-            params![id, name.trim()],
-        )?;
-        Self::get(connection, id)
-    }
-
-    pub fn list(connection: &Connection) -> rusqlite::Result<Vec<PlaylistRecord>> {
-        let mut statement = connection.prepare(&format!("SELECT p.id,p.name,p.description,{PLAYLIST_COVER},COUNT(i.track_id),COALESCE((julianday(p.created_at)-2440587.5)*86400,0),p.cover_url FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id=p.id AND i.track_id IN (SELECT t.id FROM tracks t JOIN source_items s ON s.id=t.source_item_id WHERE s.provider='bilibili') GROUP BY p.id ORDER BY p.created_at DESC,p.rowid DESC"))?;
-        let mut playlists = vec![Self::get(connection, FAVORITES_PLAYLIST_ID)?];
-        playlists.extend(
-            statement
-                .query_map([], |row| Self::map_with_ordered_cover(connection, row))?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-        );
-        Ok(playlists)
-    }
-
-    pub fn get(connection: &Connection, id: &str) -> rusqlite::Result<PlaylistRecord> {
-        if id == FAVORITES_PLAYLIST_ID {
-            return Ok(PlaylistRecord {
-                id: id.into(),
-                name: "我喜欢".into(),
-                description: "点击红心收藏的歌曲 · 默认歌单".into(),
-                cover_url: connection.query_row(
-                    &format!("{FAVORITE_ORDER_CTE} SELECT (SELECT NULLIF(COALESCE(m.cover_url,t.cover_url),'') FROM favorites f JOIN tracks t ON t.id=f.track_id JOIN source_items s ON s.id=t.source_item_id AND s.provider='bilibili' LEFT JOIN metadata_overrides m ON m.track_id=t.id {FAVORITE_ORDER_JOIN} {FAVORITE_ORDER} LIMIT 1)"),
-                    [favorite_order::positions(connection)?],
-                    |row| row.get(0),
-                )?,
-                track_count: connection
-                    .query_row("SELECT COUNT(*) FROM favorites f JOIN tracks t ON t.id=f.track_id JOIN source_items s ON s.id=t.source_item_id WHERE s.provider='bilibili'", [], |row| row.get(0))?,
-                is_system: true,
-                added_at: 0.0,
-                bili_folder_id: None,
-            });
-        }
-        connection.query_row(&format!("SELECT p.id,p.name,p.description,{PLAYLIST_COVER},COUNT(i.track_id),COALESCE((julianday(p.created_at)-2440587.5)*86400,0),p.cover_url FROM playlists p LEFT JOIN playlist_items i ON i.playlist_id=p.id AND i.track_id IN (SELECT t.id FROM tracks t JOIN source_items s ON s.id=t.source_item_id WHERE s.provider='bilibili') WHERE p.id=?1 GROUP BY p.id"), params![id], |row| Self::map_with_ordered_cover(connection, row))
-    }
-
-    fn map_with_ordered_cover(
-        connection: &Connection,
-        row: &rusqlite::Row<'_>,
-    ) -> rusqlite::Result<PlaylistRecord> {
-        let mut playlist = Self::map_row(row)?;
-        let cover: Option<String> = row.get(6)?;
-        if playlist.id.starts_with("import:")
-            && cover.as_deref().is_none_or(str::is_empty)
-            && let Some(order) = playlist_order::positions(connection, &playlist.id)?
-        {
-            playlist.cover_url = Self::custom_tracks(connection, &playlist.id, Some(&order))?
-                .into_iter()
-                .next()
-                .and_then(|track| track.cover_url.filter(|url| !url.is_empty()));
-        }
-        Ok(playlist)
-    }
-
-    pub fn tracks(connection: &Connection, id: &str) -> rusqlite::Result<Vec<TrackRecord>> {
-        if id == FAVORITES_PLAYLIST_ID {
-            let mut statement = connection.prepare(&format!(
-                "{FAVORITE_ORDER_CTE} {} {FAVORITE_ORDER_JOIN} WHERE f.track_id IS NOT NULL {FAVORITE_ORDER}",
-                LibraryRepository::select_sql()
-            ))?;
-            return statement
-                .query_map(
-                    [favorite_order::positions(connection)?],
-                    LibraryRepository::map_row,
-                )?
-                .collect();
-        }
-        let order = if id.starts_with("import:") {
-            playlist_order::positions(connection, id)?
-        } else {
-            None
-        };
-        Self::custom_tracks(connection, id, order.as_deref())
-    }
-
-    fn custom_tracks(
-        connection: &Connection,
-        id: &str,
-        order: Option<&[String]>,
-    ) -> rusqlite::Result<Vec<TrackRecord>> {
-        let mut statement = connection.prepare(&format!("{} JOIN playlist_items pi ON pi.track_id=t.id WHERE pi.playlist_id=?1 ORDER BY pi.position,CASE WHEN pi.playlist_id NOT LIKE 'import:%' THEN pi.track_id END,pi.created_at DESC,pi.rowid DESC", LibraryRepository::select_sql()))?;
-        let mut tracks = statement
-            .query_map(params![id], LibraryRepository::map_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if let Some(order) = order {
-            let entries = imported_entries::entry_ids_by_track(connection, id)
-                .map_err(rusqlite::Error::InvalidParameterName)?;
-            let ranks: HashMap<_, _> = order
-                .iter()
-                .enumerate()
-                .map(|(rank, id)| (id, rank))
-                .collect();
-            let mut ranked_slots: Vec<_> = tracks
-                .iter()
-                .enumerate()
-                .filter_map(|(index, track)| {
-                    ranks
-                        .get(entries.get(&track.id).unwrap_or(&track.id))
-                        .map(|rank| (index, *rank))
-                })
-                .collect();
-            // Keep songs matched or added since the last edit in their usual slots.
-            let slots = ranked_slots
-                .iter()
-                .map(|&(index, _)| index)
-                .collect::<Vec<_>>();
-            ranked_slots.sort_unstable_by_key(|&(_, rank)| rank);
-            let ranked = ranked_slots
-                .into_iter()
-                .map(|(index, _)| tracks[index].clone())
-                .collect::<Vec<_>>();
-            for (slot, track) in slots.into_iter().zip(ranked) {
-                tracks[slot] = track;
-            }
-        }
-        Ok(tracks)
-    }
-
-    pub fn reorder(
-        connection: &mut Connection,
-        root: &Path,
-        playlist_id: &str,
-        expected: &[String],
-        ordered: &[String],
-    ) -> rusqlite::Result<bool> {
-        let tx = connection.transaction()?;
-        let current = Self::tracks(&tx, playlist_id)?;
-        if !current.iter().map(|track| &track.id).eq(expected)
-            || expected.iter().collect::<std::collections::BTreeSet<_>>()
-                != ordered.iter().collect()
-            || expected.len() != ordered.len()
-        {
-            return Ok(false);
-        }
-        let favorite = playlist_id == FAVORITES_PLAYLIST_ID;
-        if favorite {
-            favorite_order::save(&tx, root, ordered)?;
-        } else if expected != ordered {
-            if playlist_id.starts_with("import:")
-                && imported_entries::has_entries(&tx, playlist_id)?
-            {
-                let entries = imported_entries::entry_ids_by_track(&tx, playlist_id)
-                    .map_err(rusqlite::Error::InvalidParameterName)?;
-                let order = ordered
-                    .iter()
-                    .map(|id| entries.get(id).unwrap_or(id).clone())
-                    .collect::<Vec<_>>();
-                playlist_order::save(&tx, root, playlist_id, &order)?;
-            } else {
-                let mut update = tx.prepare(
-                    "UPDATE playlist_items SET position=?3 WHERE playlist_id=?1 AND track_id=?2 AND position<>?3",
-                )?;
-                for (index, id) in ordered.iter().enumerate() {
-                    update.execute(params![playlist_id, id, index as i64])?;
-                }
-            }
-        }
-        super::list_preferences::init(&tx)?;
-        super::list_preferences::save_in_transaction(
-            &tx,
-            &[super::list_preferences::Preference {
-                entity: if favorite {
-                    "view:favorites".into()
-                } else {
-                    format!("playlist:{playlist_id}")
-                },
-                display_rank: None,
-                sort_rule: Some("source:asc".into()),
-            }],
-        )
-        .map_err(rusqlite::Error::InvalidParameterName)?;
-        tx.commit()?;
-        Ok(true)
-    }
-
-    pub fn replace_video(
-        connection: &mut Connection,
-        root: &Path,
-        playlist_id: &str,
-        previous: &str,
-        track: &super::library::TrackInput,
-        keep_existing: Option<bool>,
-    ) -> rusqlite::Result<Option<&'static str>> {
-        let favorite = playlist_id == FAVORITES_PLAYLIST_ID;
-        let tx = connection.transaction()?;
-        if !favorite && super::imported_entries::owned(&tx, playlist_id, previous)? {
-            return Ok(Some("imported"));
-        }
-        let exists = |id: &str| {
-            if favorite {
-                tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM favorites WHERE track_id=?1)",
-                    [id],
-                    |row| row.get::<_, bool>(0),
-                )
-            } else {
-                tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM playlist_items WHERE playlist_id=?1 AND track_id=?2)",
-                    params![playlist_id, id],
-                    |row| row.get::<_, bool>(0),
-                )
-            }
-        };
-        if !exists(previous)? {
-            return Ok(Some("changed"));
-        }
-        if track.id == previous {
-            return Ok(None);
-        }
-        let already_present = exists(&track.id)?;
-        if already_present && keep_existing.is_none() {
-            return Ok(Some("duplicate"));
-        }
-        if !already_present && keep_existing.is_some() {
-            return Ok(Some("changed"));
-        }
-        let move_to_previous = keep_existing != Some(true);
-        if favorite {
-            let positions = Self::tracks(&tx, playlist_id)?
-                .into_iter()
-                .filter_map(|item| {
-                    if item.id == previous {
-                        move_to_previous.then(|| track.id.clone())
-                    } else if move_to_previous && item.id == track.id {
-                        None
-                    } else {
-                        Some(item.id)
-                    }
-                })
-                .collect::<Vec<_>>();
-            favorite_order::save(&tx, root, &positions)?;
-        }
-        if already_present && keep_existing == Some(false) {
-            Self::remove_track(&tx, playlist_id, &track.id)?;
-        }
-        if move_to_previous
-            && playlist_id.starts_with("import:")
-            && let Some(order) = playlist_order::positions(&tx, playlist_id)?
-            && order.iter().any(|key| key == previous || key == &track.id)
-        {
-            let order = order
-                .into_iter()
-                .filter_map(|key| {
-                    if key == previous {
-                        Some(track.id.clone())
-                    } else {
-                        (key != track.id).then_some(key)
-                    }
-                })
-                .collect::<Vec<_>>();
-            playlist_order::save(&tx, root, playlist_id, &order)?;
-        }
-        if move_to_previous {
-            LibraryRepository::upsert_source(&tx, track)?;
-            if favorite {
-                tx.execute(
-                    "UPDATE favorites SET track_id=?2 WHERE track_id=?1",
-                    params![previous, track.id],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE playlist_items SET track_id=?3 WHERE playlist_id=?1 AND track_id=?2",
-                    params![playlist_id, previous, track.id],
-                )?;
-            }
-        } else {
-            Self::remove_track(&tx, playlist_id, previous)?;
-        }
-        if !favorite {
-            tx.execute(
-                "UPDATE playlists SET updated_at=CURRENT_TIMESTAMP WHERE id=?1",
-                [playlist_id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(None)
-    }
-
-    pub fn add_track(
-        connection: &Connection,
-        playlist_id: &str,
-        track_id: &str,
-    ) -> rusqlite::Result<()> {
-        Self::add_tracks(connection, playlist_id, &[track_id.to_owned()], false)
-    }
-
-    pub fn add_tracks(
-        connection: &Connection,
-        playlist_id: &str,
-        track_ids: &[String],
-        append: bool,
-    ) -> rusqlite::Result<()> {
-        let tx = connection.unchecked_transaction()?;
-        let mut seen = std::collections::HashSet::new();
-        let ids = track_ids
-            .iter()
-            .filter(|id| seen.insert(id.as_str()))
-            .collect::<Vec<_>>();
-        if playlist_id == FAVORITES_PLAYLIST_ID {
-            // An explicit add brings the selected batch to the front. The key stays unique.
-            for id in ids.into_iter().rev() {
-                tx.execute("DELETE FROM favorites WHERE track_id=?1", [id])?;
-                LibraryRepository::set_favorite(&tx, id, true)?;
-            }
-        } else if !ids.is_empty() {
-            let start: i64 = if append {
-                tx.query_row(
-                    "SELECT COALESCE(MAX(position)+1,0) FROM playlist_items WHERE playlist_id=?1",
-                    [playlist_id],
-                    |r| r.get(0),
-                )?
-            } else {
-                tx.execute(
-                    "UPDATE playlist_items SET position=position+?2 WHERE playlist_id=?1",
-                    params![playlist_id, ids.len() as i64],
-                )?;
-                0
-            };
-            for (index, id) in ids.into_iter().enumerate() {
-                let position = start + index as i64;
-                if append {
-                    tx.execute(
-                        "INSERT INTO playlist_items(playlist_id,track_id,position,created_at)
-                         VALUES(?1,?2,?3,strftime('%Y-%m-%d %H:%M:%f','now')) ON CONFLICT DO NOTHING",
-                        params![playlist_id, id, position],
-                    )?;
-                } else {
-                    tx.execute(
-                        "INSERT INTO playlist_items(playlist_id,track_id,position,created_at)
-                         VALUES(?1,?2,?3,strftime('%Y-%m-%d %H:%M:%f','now'))
-                         ON CONFLICT(playlist_id,track_id) DO UPDATE SET position=excluded.position, created_at=excluded.created_at",
-                        params![playlist_id, id, position],
-                    )?;
-                }
-            }
-            tx.execute(
-                "UPDATE playlists SET updated_at=CURRENT_TIMESTAMP WHERE id=?1",
-                [playlist_id],
-            )?;
-        }
-        tx.commit()
-    }
-
-    pub fn remove_track(
-        connection: &Connection,
-        playlist_id: &str,
-        track_id: &str,
-    ) -> rusqlite::Result<()> {
-        if playlist_id == FAVORITES_PLAYLIST_ID {
-            return LibraryRepository::set_favorite(connection, track_id, false);
-        }
-        connection.execute_batch("SAVEPOINT playlist_remove")?;
-        let result = (|| {
-            super::imported_entries::remove(connection, playlist_id, Some(track_id))
-                .map_err(rusqlite::Error::InvalidParameterName)?;
-            connection.execute(
-                "DELETE FROM playlist_items WHERE playlist_id=?1 AND track_id=?2",
-                params![playlist_id, track_id],
-            )?;
-            connection.execute(
-                "UPDATE playlists SET updated_at=CURRENT_TIMESTAMP WHERE id=?1",
-                params![playlist_id],
-            )?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => connection.execute_batch("RELEASE playlist_remove"),
-            Err(e) => {
-                let _ = connection
-                    .execute_batch("ROLLBACK TO playlist_remove; RELEASE playlist_remove");
-                Err(e)
-            }
-        }
-    }
-
-    pub fn delete(connection: &Connection, id: &str) -> rusqlite::Result<()> {
-        Self::ensure_custom(id)?;
-        connection.execute_batch("SAVEPOINT playlist_delete")?;
-        let result = (|| {
-            super::imported_entries::remove(connection, id, None)
-                .map_err(rusqlite::Error::InvalidParameterName)?;
-            connection.execute("DELETE FROM playlists WHERE id=?1", params![id])?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => connection.execute_batch("RELEASE playlist_delete"),
-            Err(e) => {
-                let _ = connection
-                    .execute_batch("ROLLBACK TO playlist_delete; RELEASE playlist_delete");
-                Err(e)
-            }
-        }
-    }
-
-    pub fn rename(connection: &Connection, id: &str, name: &str) -> rusqlite::Result<()> {
-        Self::ensure_custom(id)?;
-        connection.execute(
-            "UPDATE playlists SET name=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?1",
-            params![id, name.trim()],
-        )?;
-        Ok(())
-    }
-
-    fn ensure_custom(id: &str) -> rusqlite::Result<()> {
-        if id == FAVORITES_PLAYLIST_ID {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "默认歌单不能删除或重命名".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistRecord> {
-        Ok(PlaylistRecord {
-            id: row.get(0)?,
-            name: row.get(1)?,
-            description: row.get(2)?,
-            cover_url: row.get(3)?,
-            track_count: row.get(4)?,
-            is_system: false,
-            added_at: row.get(5)?,
-            bili_folder_id: None,
-        })
     }
 }

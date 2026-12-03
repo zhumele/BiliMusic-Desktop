@@ -20,6 +20,7 @@ use crate::infrastructure::database::Database;
 use crate::infrastructure::diagnostics::Diagnostics;
 use crate::infrastructure::media_proxy::MediaProxy;
 use crate::infrastructure::providers::bilibili::BilibiliProvider;
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 use crate::infrastructure::providers::hot_search::HotSearchProvider;
 use crate::infrastructure::providers::lrclib::LrclibProvider;
 use crate::infrastructure::providers::music_catalog::MusicCatalogProvider;
@@ -85,11 +86,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.manage(bilibili);
     app.manage(LrclibProvider::new().map_err(|e| format!("初始化歌词源失败: {e}"))?);
     app.manage(MusicCatalogProvider::new().map_err(|e| format!("初始化音乐库失败: {e}"))?);
-    // 0.4.6 新增：热搜缓存与网易云推荐源（含每日推荐登录态）。
+    // 0.4.6 新增：热搜缓存（与 providers::hot_search 的模块 cfg 保持一致；
+    // 开启 external-desktop-plugins 时热搜改由外部插件提供）。
+    #[cfg(any(not(feature = "external-desktop-plugins"), test))]
     app.manage(
         HotSearchProvider::new(Some(data_dir.join("music-hot-search-v1")))
             .map_err(|e| format!("初始化热搜缓存失败: {e}"))?,
     );
+    // 离线歌词/字幕伴侣任务与 media_set_subtitle_preference 需要的状态。
+    app.manage(crate::infrastructure::offline_media::OfflineMedia::default());
+    // upstream 0.5.1 新增的插件注册表。server 模式没有第二个 WebView，
+    // PluginHost / PluginServices 不注册；这里只保留纯逻辑的快照/市场能力，
+    // 供 plugin_market_* 等不依赖窗口的命令使用（构造为纯内存，无 IO）。
+    app.manage(crate::infrastructure::plugins::PluginRegistry::new(
+        data_dir.join("plugins-v1"),
+        env!("CARGO_PKG_VERSION")
+            .parse()
+            .map_err(|e| format!("解析应用版本失败: {e}"))?,
+        "app.bilimusic",
+    ));
     app.manage(crate::interface::recommendation::RecommendationState::new(
         app.handle(),
     ));

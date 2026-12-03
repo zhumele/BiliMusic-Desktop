@@ -12,16 +12,15 @@ use axum::{
 use futures_util::StreamExt;
 use reqwest::Client;
 use std::pin::Pin;
+#[cfg(any(target_os = "ios", test))]
+use std::sync::atomic::AtomicBool;
 type BlockProgress = (Arc<Vec<u8>>, bool, Option<String>);
 type BlockReceiver = tokio::sync::watch::Receiver<BlockProgress>;
 type BlockStream =
     Pin<Box<dyn futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>>;
 use std::{
     collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager};
@@ -49,6 +48,10 @@ enum FragmentManifest {
     Pending(String),
 }
 
+// The legacy AVC patch is resolved once per media entry and shared with the
+// streaming tasks.
+type LegacyAvcCell = Arc<tokio::sync::OnceCell<Option<(u64, Arc<AvcPatch>)>>>;
+
 #[derive(Clone)]
 struct MediaEntry {
     manifest: Option<FragmentManifest>,
@@ -59,7 +62,7 @@ struct MediaEntry {
     local_path: Option<std::path::PathBuf>,
     prefix: Arc<RwLock<(Vec<u8>, u64)>>,
     legacy_edit: Arc<tokio::sync::OnceCell<Option<usize>>>,
-    legacy_avc: Arc<tokio::sync::OnceCell<Option<(u64, Arc<AvcPatch>)>>>,
+    legacy_avc: LegacyAvcCell,
     cached: Option<Arc<CachedAudio>>,
 }
 
@@ -79,11 +82,15 @@ struct ProxyServer {
 pub struct MediaProxy {
     server: Mutex<ProxyServer>,
     health_client: Client,
+    #[cfg(any(target_os = "ios", test))]
     background_idle: AtomicBool,
     state: ProxyState,
 }
 
 impl MediaProxy {
+    // The app starts the proxy through `start_cached`; the plain constructor
+    // exists for the proxy tests, which do not need the app cache.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn start() -> Result<Self, Box<dyn std::error::Error>> {
         Self::start_inner(None, None).await
     }
@@ -138,6 +145,7 @@ impl MediaProxy {
                 .pool_max_idle_per_host(0)
                 .timeout(Duration::from_millis(700))
                 .build()?,
+            #[cfg(any(target_os = "ios", test))]
             background_idle: AtomicBool::new(false),
             state,
         })
@@ -157,6 +165,7 @@ impl MediaProxy {
     // iOS may defunct a listening socket while paused/suspended without terminating
     // axum's accept task. Refreshing the CDN client cannot repair that listener.
     pub async fn ensure_running(&self) -> std::io::Result<()> {
+        #[cfg(any(target_os = "ios", test))]
         self.background_idle.store(false, Ordering::SeqCst);
         let mut server = self.server.lock().await;
         let healthy = if server.task.is_some() {
@@ -193,9 +202,13 @@ impl MediaProxy {
         }
         Ok(())
     }
+    // Background parking is driven by the iOS host and the proxy tests; other
+    // platforms keep the listener alive for the whole process.
+    #[cfg(any(target_os = "ios", test))]
     pub fn set_background_idle(&self, idle: bool) {
         self.background_idle.store(idle, Ordering::SeqCst);
     }
+    #[cfg(any(target_os = "ios", test))]
     pub async fn park_if_idle(&self) {
         let mut server = self.server.lock().await;
         // A queued background callback must not close a listener just revived by play.
@@ -282,23 +295,22 @@ impl MediaProxy {
         }) {
             // A re-resolved playurl may keep the primary URL while rotating its
             // backup CDNs. Refresh the route instead of retaining stale backups.
-            if let Some(preferred) = entry.upstream_urls.first() {
-                if let Some(index) = upstream_urls.iter().position(|url| url == preferred) {
-                    upstream_urls.swap(0, index);
-                }
+            if let Some(preferred) = entry.upstream_urls.first()
+                && let Some(index) = upstream_urls.iter().position(|url| url == preferred)
+            {
+                upstream_urls.swap(0, index);
             }
             entry.upstream_urls = upstream_urls;
             entry.expires_at = Instant::now() + ENTRY_LIFETIME;
             return self.local_url(id).await;
         }
-        if entries.len() >= MAX_ENTRIES {
-            if let Some(oldest) = entries
+        if entries.len() >= MAX_ENTRIES
+            && let Some(oldest) = entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.expires_at)
                 .map(|(id, _)| id.clone())
-            {
-                entries.remove(&oldest);
-            }
+        {
+            entries.remove(&oldest);
         }
         entries.insert(
             media_id.clone(),
@@ -322,14 +334,13 @@ impl MediaProxy {
         let id = Uuid::new_v4().simple().to_string();
         let mut entries = self.state.entries.write().await;
         entries.retain(|_, entry| entry.expires_at > Instant::now());
-        if entries.len() >= MAX_ENTRIES {
-            if let Some(oldest) = entries
+        if entries.len() >= MAX_ENTRIES
+            && let Some(oldest) = entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.expires_at)
                 .map(|(id, _)| id.clone())
-            {
-                entries.remove(&oldest);
-            }
+        {
+            entries.remove(&oldest);
         }
         entries.insert(
             id.clone(),
@@ -337,7 +348,7 @@ impl MediaProxy {
                 manifest: None,
                 upgrade_gate: None,
                 upstream_urls: vec![],
-                content_type: "audio/mp4".into(),
+                content_type: audio_mime(&path).unwrap_or("audio/mp4").into(),
                 expires_at: Instant::now() + Duration::from_secs(24 * 3600),
                 local_path: Some(path),
                 prefix: Arc::new(RwLock::new((Vec::new(), 0))),
@@ -357,7 +368,7 @@ impl MediaProxy {
     pub async fn cached_audio(&self, track_id: &str, quality: u32) -> Option<String> {
         let cache = self.state.cache.as_ref()?;
         let variant = cache.find(track_id, quality)?;
-        Some(self.register_cached(variant, vec![]).await)
+        Some(self.register_cached(variant, vec![], None).await)
     }
     pub async fn complete_cached_audio(&self, track_id: &str, quality: u32) -> Option<String> {
         let cache = self.state.cache.as_ref()?.clone();
@@ -366,7 +377,7 @@ impl MediaProxy {
             tauri::async_runtime::spawn_blocking(move || cache.find_complete(&id, quality))
                 .await
                 .ok()??;
-        Some(self.register_cached(variant, vec![]).await)
+        Some(self.register_cached(variant, vec![], None).await)
     }
     pub async fn guard_upgrade(&self, url: &str, bandwidth: u64) -> String {
         let id = Uuid::new_v4().simple().to_string();
@@ -393,14 +404,13 @@ impl MediaProxy {
             FragmentManifest::Pending(_) => FragmentManifest::Pending(local.clone()),
         });
         entries.retain(|_, value| value.expires_at > Instant::now());
-        if entries.len() >= MAX_ENTRIES {
-            if let Some(oldest) = entries
+        if entries.len() >= MAX_ENTRIES
+            && let Some(oldest) = entries
                 .iter()
                 .min_by_key(|(_, value)| value.expires_at)
                 .map(|(key, _)| key.clone())
-            {
-                entries.remove(&oldest);
-            }
+        {
+            entries.remove(&oldest);
         }
         entries.insert(id.clone(), entry);
         drop(entries);
@@ -410,6 +420,7 @@ impl MediaProxy {
             local
         }
     }
+    #[cfg(test)]
     pub async fn register_audio(
         &self,
         track_id: &str,
@@ -417,6 +428,19 @@ impl MediaProxy {
         cid: i64,
         quality: u32,
         source: super::providers::bilibili::PlaybackSource,
+    ) -> String {
+        self.register_scoped_audio(track_id, bvid, cid, quality, source, None)
+            .await
+    }
+
+    pub async fn register_scoped_audio(
+        &self,
+        track_id: &str,
+        bvid: &str,
+        cid: i64,
+        quality: u32,
+        source: super::providers::bilibili::PlaybackSource,
+        account_session: Option<&str>,
     ) -> String {
         if self
             .state
@@ -437,12 +461,32 @@ impl MediaProxy {
             let urls = std::iter::once(source.audio_url)
                 .chain(source.backup_urls)
                 .collect();
-            self.register_cached(variant, urls).await
+            self.register_cached(variant, urls, account_session).await
         } else {
             self.register_stream(source.audio_url, source.backup_urls, source.mime_type)
                 .await
         }
     }
+    pub fn backfill_companions(
+        &self,
+        track: &super::repositories::library::TrackRecord,
+        account_session: &str,
+    ) {
+        if let Some(app) = &self.state.app {
+            super::offline_media::schedule(
+                app,
+                track.id.clone(),
+                track.bvid.clone(),
+                track.cid,
+                account_session.to_owned(),
+                self.state
+                    .cache
+                    .as_ref()
+                    .map(|cache| cache.generation.load(std::sync::atomic::Ordering::Acquire)),
+            );
+        }
+    }
+
     pub async fn platform_cached_url(&self, url: String, duration_seconds: i64) -> String {
         let id = url.rsplit('/').next().unwrap_or_default();
         let codecs = self
@@ -500,13 +544,14 @@ impl MediaProxy {
         {
             let id = url.rsplit('/').next().unwrap_or_default();
             let mut entries = self.state.entries.write().await;
-            if let Some(entry) = entries.get_mut(id) {
-                if entry.local_path.is_none() && entry.content_type == "audio/mp4" {
-                    if entry.manifest.is_none() {
-                        entry.manifest = Some(FragmentManifest::Pending(url.clone()));
-                    }
-                    return format!("{url}/index.m3u8");
+            if let Some(entry) = entries.get_mut(id)
+                && entry.local_path.is_none()
+                && entry.content_type == "audio/mp4"
+            {
+                if entry.manifest.is_none() {
+                    entry.manifest = Some(FragmentManifest::Pending(url.clone()));
                 }
+                return format!("{url}/index.m3u8");
             }
         }
         url
@@ -546,13 +591,20 @@ impl MediaProxy {
         eprintln!("[playback] stage=fragment_index segments={count}");
         Ok(Some(format!("{url}/index.m3u8")))
     }
-    async fn register_cached(&self, mut variant: Variant, urls: Vec<String>) -> String {
+    async fn register_cached(
+        &self,
+        mut variant: Variant,
+        urls: Vec<String>,
+        account_session: Option<&str>,
+    ) -> String {
         let cache = self.state.cache.as_ref().unwrap().clone();
         variant.total = cache.total(&variant.key).unwrap_or(variant.total);
         let audio = CachedAudio {
             preferred: std::sync::atomic::AtomicUsize::new(usize::MAX),
             total: std::sync::atomic::AtomicU64::new(variant.total),
             variant,
+            account_session: account_session.map(str::to_owned),
+            companion_started: std::sync::atomic::AtomicBool::new(false),
             generation: cache.generation.load(std::sync::atomic::Ordering::Acquire),
             cache,
             urls: tokio::sync::Mutex::new(urls),
@@ -562,14 +614,13 @@ impl MediaProxy {
         let id = Uuid::new_v4().simple().to_string();
         let mut entries = self.state.entries.write().await;
         entries.retain(|_, v| v.expires_at > Instant::now());
-        if entries.len() >= MAX_ENTRIES {
-            if let Some(key) = entries
+        if entries.len() >= MAX_ENTRIES
+            && let Some(key) = entries
                 .iter()
                 .min_by_key(|(_, v)| v.expires_at)
                 .map(|(k, _)| k.clone())
-            {
-                entries.remove(&key);
-            }
+        {
+            entries.remove(&key);
         }
         entries.insert(
             id.clone(),
@@ -658,13 +709,12 @@ async fn proxy_manifest(
     let Some(entry) = entry else {
         return status_response(StatusCode::GONE);
     };
-    if let Some((bandwidth, gate)) = &entry.upgrade_gate {
-        if !*gate
+    if let Some((bandwidth, gate)) = &entry.upgrade_gate
+        && !*gate
             .get_or_init(|| upgrade_feasible(&state, &entry, *bandwidth))
             .await
-        {
-            return status_response(StatusCode::SERVICE_UNAVAILABLE);
-        }
+    {
+        return status_response(StatusCode::SERVICE_UNAVAILABLE);
     }
     let manifest = match &entry.manifest {
         Some(FragmentManifest::Ready(manifest)) => manifest.clone(),
@@ -718,11 +768,39 @@ struct CachedAudio {
     total: std::sync::atomic::AtomicU64,
     cache: Arc<PlaybackCache>,
     generation: u64,
+    account_session: Option<String>,
+    companion_started: std::sync::atomic::AtomicBool,
     urls: tokio::sync::Mutex<Vec<String>>,
     locks: tokio::sync::Mutex<HashMap<u64, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     active: tokio::sync::Mutex<HashMap<u64, BlockReceiver>>,
 }
 impl CachedAudio {
+    fn invalidate(&self, state: &ProxyState) {
+        if self.cache.invalidate(&self.variant.key, self.generation)
+            && let Some(app) = &state.app
+        {
+            super::offline_subtitles::prune_in_background(app);
+        }
+    }
+
+    fn schedule_companions(&self, app: Option<&tauri::AppHandle>) {
+        if let (Some(app), Some(session)) = (app, &self.account_session)
+            && !self
+                .companion_started
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let variant = &self.variant;
+            super::offline_media::schedule(
+                app,
+                variant.track_id.clone(),
+                variant.bvid.clone(),
+                variant.cid,
+                session.clone(),
+                Some(self.generation),
+            );
+        }
+    }
+
     async fn block(
         self: &Arc<Self>,
         state: &ProxyState,
@@ -740,6 +818,7 @@ impl CachedAudio {
         index: u64,
     ) -> Result<BlockStream, std::io::Error> {
         if let Some(bytes) = self.cache.read(&self.variant.key, index) {
+            self.schedule_companions(state.app.as_ref());
             return Ok(Box::pin(futures_util::stream::once(async move {
                 Ok(bytes.into())
             })));
@@ -759,6 +838,7 @@ impl CachedAudio {
         };
         let guard = gate.lock_owned().await;
         if let Some(bytes) = self.cache.read(&self.variant.key, index) {
+            self.schedule_companions(state.app.as_ref());
             return Ok(Box::pin(futures_util::stream::once(async move {
                 Ok(bytes.into())
             })));
@@ -790,7 +870,7 @@ impl CachedAudio {
                     &source,
                 );
                 if variant.fingerprint != self.variant.fingerprint {
-                    self.cache.invalidate(&self.variant.key);
+                    self.invalidate(state);
                     return Err(std::io::Error::other("音源已更新，请重新播放"));
                 }
                 *urls = std::iter::once(source.audio_url)
@@ -832,7 +912,7 @@ impl CachedAudio {
             || span.1 != (start + CHUNK_SIZE - 1).min(span.2 - 1)
             || (total > 0 && total != span.2)
         {
-            self.cache.invalidate(&self.variant.key);
+            self.invalidate(state);
             return Err(std::io::Error::other("音频片段发生变化，请重新播放"));
         }
         self.total
@@ -869,6 +949,7 @@ impl CachedAudio {
         // not wait for the first request's entire cache block to complete.
         drop(guard);
         let audio = self.clone();
+        let app = state.app.clone();
         tokio::spawn(async move {
             futures_util::pin_mut!(stream);
             let mut bytes = Vec::new();
@@ -895,11 +976,21 @@ impl CachedAudio {
                 return;
             }
             // Persist only complete blocks and respect clear-cache generations.
-            let _ = audio
+            let saved = audio
                 .cache
                 .write(&audio.variant, span.2, index, &bytes, audio.generation);
             sender.send_replace((Arc::new(bytes), true, None));
             audio.active.lock().await.remove(&index);
+            if let Ok(saved) = saved {
+                if saved.evicted
+                    && let Some(app) = &app
+                {
+                    super::offline_subtitles::prune_in_background(app);
+                }
+                if saved.stored {
+                    audio.schedule_companions(app.as_ref());
+                }
+            }
         });
         Ok(block_progress_stream(receiver))
     }
@@ -1058,13 +1149,12 @@ async fn proxy_media(
     if entry.expires_at <= Instant::now() {
         return status_response(StatusCode::GONE);
     }
-    if let Some((bandwidth, gate)) = &entry.upgrade_gate {
-        if !*gate
+    if let Some((bandwidth, gate)) = &entry.upgrade_gate
+        && !*gate
             .get_or_init(|| upgrade_feasible(&state, &entry, *bandwidth))
             .await
-        {
-            return status_response(StatusCode::SERVICE_UNAVAILABLE);
-        }
+    {
+        return status_response(StatusCode::SERVICE_UNAVAILABLE);
     }
     if uri.query() == Some("legacy_avc=1") && entry.content_type == "video/mp4" {
         match serve_legacy_avc(&state, &media_id, &entry, &request_headers).await {
@@ -1243,7 +1333,7 @@ async fn serve_media_entry(
     request_headers: &HeaderMap,
 ) -> Response<Body> {
     if let Some(path) = entry.local_path {
-        return serve_local(&path, request_headers).await;
+        return serve_local(&path, &entry.content_type, request_headers).await;
     }
     if let Some(audio) = &entry.cached {
         return serve_cached_audio(state, audio.clone(), request_headers).await;
@@ -1255,21 +1345,21 @@ async fn serve_media_entry(
         .and_then(|value| value.to_str().ok())
     {
         let cache = entry.prefix.read().await;
-        if let Some((start, end)) = byte_range(Some(range), cache.1) {
-            if end < cache.0.len() as u64 {
-                return Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(header::CONTENT_TYPE, &entry.content_type)
-                    .header(
-                        header::CONTENT_RANGE,
-                        format!("bytes {start}-{end}/{}", cache.1),
-                    )
-                    .header(header::CONTENT_LENGTH, end - start + 1)
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .body(Body::from(cache.0[start as usize..=end as usize].to_vec()))
-                    .unwrap();
-            }
+        if let Some((start, end)) = byte_range(Some(range), cache.1)
+            && end < cache.0.len() as u64
+        {
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, &entry.content_type)
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{}", cache.1),
+                )
+                .header(header::CONTENT_LENGTH, end - start + 1)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::from(cache.0[start as usize..=end as usize].to_vec()))
+                .unwrap();
         }
     }
     let client = state.client.read().await.clone();
@@ -1279,16 +1369,14 @@ async fn serve_media_entry(
     else {
         return status_response(StatusCode::BAD_GATEWAY);
     };
-    if selected > 0 {
-        if let Some(stored) = state.entries.write().await.get_mut(media_id) {
-            if let Some(position) = stored
-                .upstream_urls
-                .iter()
-                .position(|url| url == &entry.upstream_urls[selected])
-            {
-                stored.upstream_urls.swap(0, position);
-            }
-        }
+    if selected > 0
+        && let Some(stored) = state.entries.write().await.get_mut(media_id)
+        && let Some(position) = stored
+            .upstream_urls
+            .iter()
+            .position(|url| url == &entry.upstream_urls[selected])
+    {
+        stored.upstream_urls.swap(0, position);
     }
     let status = upstream.status();
     let upstream_headers = upstream.headers().clone();
@@ -1420,18 +1508,17 @@ fn resumable_media(
                         HeaderValue::from_str(&format!("bytes={}-{end}", t.offset)).unwrap();
                     if let Some((next, index, prefix)) =
                         fetch_playback_range(&t.client, &urls, Some(&range)).await
+                        && response_span(next.headers()) == Some((t.offset, end, total))
                     {
-                        if response_span(next.headers()) == Some((t.offset, end, total)) {
-                            t.selected = t
-                                .entry
-                                .upstream_urls
-                                .iter()
-                                .position(|url| url == &urls[index])
-                                .unwrap();
-                            t.response = next;
-                            t.pending = Some(prefix);
-                            continue;
-                        }
+                        t.selected = t
+                            .entry
+                            .upstream_urls
+                            .iter()
+                            .position(|url| url == &urls[index])
+                            .unwrap();
+                        t.response = next;
+                        t.pending = Some(prefix);
+                        continue;
                     }
                 }
             }
@@ -1589,7 +1676,7 @@ pub async fn fetch_upstream(
     Err(failure)
 }
 
-async fn serve_local(path: &std::path::Path, headers: &HeaderMap) -> Response<Body> {
+async fn serve_local(path: &std::path::Path, mime: &str, headers: &HeaderMap) -> Response<Body> {
     let Ok(mut file) = tokio::fs::File::open(path).await else {
         return status_response(StatusCode::NOT_FOUND);
     };
@@ -1618,10 +1705,7 @@ async fn serve_local(path: &std::path::Path, headers: &HeaderMap) -> Response<Bo
         } else {
             StatusCode::OK
         })
-        .header(
-            header::CONTENT_TYPE,
-            audio_mime(path).unwrap_or("audio/mp4"),
-        )
+        .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_LENGTH, length)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
@@ -1720,9 +1804,47 @@ fn status_response(status: StatusCode) -> Response<Body> {
         .expect("status response")
 }
 
+// Downloaded Bilibili audio is served locally for offline playback.
+pub(crate) fn audio_mime(path: &std::path::Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mp3" => Some("audio/mpeg"),
+        "m4a" => Some("audio/mp4"),
+        "mp4" => Some("video/mp4"),
+        "flac" => Some("audio/flac"),
+        "aac" => Some("audio/aac"),
+        "wav" => Some("audio/wav"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::MediaProxy;
+
+    // Windows refuses to delete a directory while `index.sqlite3` still has an
+    // open handle (ERROR_SHARING_VIOLATION); Unix just unlinks open files, so
+    // the error only shows up on Windows. Dropping the test's own Arcs is not
+    // enough: `MediaProxy::Drop` only aborts the server task asynchronously,
+    // and in-flight block/preload tasks can briefly keep their own
+    // `Arc<PlaybackCache>` (and therefore the sqlite connection) alive. Wait
+    // for them to release it, but still fail if the handle is never released.
+    async fn remove_temp_dir(root: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match std::fs::remove_dir_all(root) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "failed to remove temporary directory {}: {error}",
+                        root.display()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn legacy_avc_route_preserves_byte_ranges_including_splits_inside_the_sps() {
@@ -1919,6 +2041,122 @@ mod tests {
             .unwrap();
         assert_eq!(response.bytes().await.unwrap().as_ref(), valid_edit);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn progressive_mp4_keeps_mime_and_bytes_across_mirrors_ranges_and_offline_cache() {
+        use super::*;
+        use crate::infrastructure::providers::bilibili::PlaybackSource;
+
+        let payload = b"\0\0\0\x0cftypisom\0\0\0\x0bmoovabc\0\0\0\x0cmdat0123";
+        let total = payload.len();
+        let app = Router::new()
+            .route("/primary.mp4", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/backup.mp4",
+                get(move |headers: HeaderMap| async move {
+                    let range = headers
+                        .get(header::RANGE)
+                        .and_then(|value| value.to_str().ok());
+                    let (start, end) = byte_range(range, total as u64).unwrap();
+                    let mut response = Response::builder()
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::CONTENT_LENGTH, end - start + 1);
+                    if range.is_some() {
+                        response = response.status(StatusCode::PARTIAL_CONTENT).header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total}"),
+                        );
+                    }
+                    response
+                        .body(Body::from(&payload[start as usize..=end as usize]))
+                        .unwrap()
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = PlaybackSource {
+            quality_id: 0,
+            audio_url: format!("{base}/primary.mp4"),
+            backup_urls: vec![format!("{base}/backup.mp4")],
+            mime_type: "video/mp4".into(),
+            codecs: String::new(),
+            bandwidth: 321_907,
+        };
+        let client = Client::new();
+        let (download, selected) = fetch_upstream(
+            &client,
+            &[source.audio_url.clone(), source.backup_urls[0].clone()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected, 1);
+        assert_eq!(download.bytes().await.unwrap().as_ref(), payload);
+
+        let direct = MediaProxy::start().await.unwrap();
+        let url = direct
+            .register_stream(
+                source.audio_url.clone(),
+                source.backup_urls.clone(),
+                source.mime_type.clone(),
+            )
+            .await;
+        assert_eq!(
+            direct.platform_video_url(url.clone(), &source.codecs).await,
+            url
+        );
+        let response = client
+            .get(&url)
+            .header(header::RANGE, "bytes=4-7")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            format!("bytes 4-7/{total}")
+        );
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"ftyp");
+
+        let root = std::env::temp_dir().join(format!("bilimusic-cache-mp4-{}", Uuid::new_v4()));
+        let cache =
+            Arc::new(PlaybackCache::open(root.join("media"), root.join("config.json")).unwrap());
+        let proxy = MediaProxy::start_inner(Some(cache.clone()), None)
+            .await
+            .unwrap();
+        let url = proxy.register_audio("test", "BVtest", 1, 0, source).await;
+        assert_eq!(proxy.platform_audio_url(url.clone(), 225, "").await, url);
+        let response = client
+            .get(format!("{url}?legacy_mp4=1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), payload);
+        upstream.abort();
+        let _ = upstream.await;
+
+        let url = proxy.complete_cached_audio("test", 0).await.unwrap();
+        assert_eq!(proxy.platform_cached_url(url.clone(), 225).await, url);
+        let response = client
+            .get(&url)
+            .header(header::RANGE, "bytes=-4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            format!("bytes {}-{}/{total}", total - 4, total - 1)
+        );
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"0123");
+        drop(proxy);
+        drop(cache);
+        remove_temp_dir(&root).await;
     }
 
     #[tokio::test]
@@ -2283,7 +2521,9 @@ mod tests {
             );
             assert!(result.status.success());
         }
-        std::fs::remove_dir_all(root).unwrap();
+        drop(audio);
+        drop(proxy);
+        remove_temp_dir(&root).await;
     }
 
     #[tokio::test]
@@ -2381,7 +2621,8 @@ mod tests {
         drop(uncached);
         drop(cache);
         upstream.abort();
-        std::fs::remove_dir_all(root).unwrap();
+        let _ = upstream.await;
+        remove_temp_dir(&root).await;
     }
 
     #[tokio::test]
@@ -2510,8 +2751,19 @@ mod tests {
             &payload[payload.len() - 23..]
         );
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+        // The streaming response can finish before the last block is on disk.
+        let variant = cache.find("test:42", 0).unwrap();
+        let last_block = (payload.len() as u64 - 1) / CHUNK_SIZE;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while cache.read(&variant.key, last_block).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the requested tail is cached before the offline restart");
         upstream.abort();
         let _ = upstream.await;
+        drop(proxy);
         // Open a new index/route with no provider and no upstream URLs, as after an offline restart.
         let reopened =
             Arc::new(PlaybackCache::open(root.join("media"), root.join("config.json")).unwrap());
@@ -2584,7 +2836,10 @@ mod tests {
         );
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert_eq!(reopened.clear().unwrap().used_bytes, 0);
-        std::fs::remove_dir_all(root).unwrap();
+        drop(proxy);
+        drop(reopened);
+        drop(cache);
+        remove_temp_dir(&root).await;
     }
 
     #[test]
@@ -2769,8 +3024,12 @@ mod tests {
         }
         assert_eq!(size, CHUNK_SIZE as usize);
         assert_eq!(cache.status().unwrap().used_bytes, CHUNK_SIZE);
+        drop(response);
+        drop(proxy);
+        drop(cache);
         upstream.abort();
-        std::fs::remove_dir_all(root).unwrap();
+        let _ = upstream.await;
+        remove_temp_dir(&root).await;
     }
 
     #[tokio::test]
@@ -3007,7 +3266,7 @@ mod tests {
         tokio::fs::write(&path, b"0123456789").await.unwrap();
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(axum::http::header::RANGE, "bytes=3-6".parse().unwrap());
-        let response = super::serve_local(&path, &headers).await;
+        let response = super::serve_local(&path, "audio/mp4", &headers).await;
         assert_eq!(response.status(), axum::http::StatusCode::PARTIAL_CONTENT);
         assert_eq!(
             response.headers()[axum::http::header::CONTENT_RANGE],
@@ -3222,17 +3481,5 @@ mod tests {
             eprintln!("browser media probe ready for 60 seconds");
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
-    }
-}
-
-// Downloaded Bilibili audio is served locally for offline playback.
-pub(crate) fn audio_mime(path: &std::path::Path) -> Option<&'static str> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "mp3" => Some("audio/mpeg"),
-        "m4a" => Some("audio/mp4"),
-        "flac" => Some("audio/flac"),
-        "aac" => Some("audio/aac"),
-        "wav" => Some("audio/wav"),
-        _ => None,
     }
 }

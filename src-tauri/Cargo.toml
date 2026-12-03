@@ -1,6 +1,6 @@
 [package]
 name = "bilimusic-desktop"
-version = "0.4.6"
+version = "0.5.1"
 description = "A clean-room desktop music client"
 authors = ["BiliMusic Contributors"]
 edition = "2024"
@@ -16,7 +16,8 @@ path = "src/bin/bilimusic-server.rs"
 required-features = ["server"]
 
 [features]
-default = []
+default = ["external-desktop-plugins"]
+external-desktop-plugins = []
 # fnOS / 浏览器模式：用 Tauri MockRuntime 承载无窗口 App，通过 HTTP 暴露命令。
 server = ["tauri/test"]
 
@@ -34,9 +35,9 @@ tauri-plugin-store = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-semver = "1"
+semver = { version = "1", features = ["serde"] }
 thiserror = "2"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies", "stream", "gzip", "brotli", "deflate"] }
 flate2 = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "io-util", "macros", "signal"] }
@@ -44,8 +45,10 @@ tokio-util = { version = "0.7", features = ["io"] }
 url = "2"
 axum = "0.8"
 uuid = { version = "1", features = ["v4"] }
-quick-xml = "0.38"
+quick-xml = "0.42"
 futures-util = "0.3"
+rquickjs = { version = "0.11.0", features = ["loader"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
@@ -55,11 +58,37 @@ souvlaki = "0.9.3"
 lofty = "0.25.5"
 walkdir = "2"
 
+[target.'cfg(all(not(target_env = "ohos"), any(target_os = "macos", target_os = "windows", target_os = "linux")))'.dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["image-data", "wayland-data-control"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+percent-encoding = "2"
+tauri = { version = "2", features = ["unstable"] }
+tokio = { version = "1", features = ["process"] }
+wry = "0.57.4"
+
+[target.'cfg(all(not(target_env = "ohos"), any(target_os = "macos", target_os = "linux")))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+gtk = "0.18"
+
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-android-player = { path = "../native/android-player" }
+tauri-plugin-android-player = { path = "../native/android-player", version = "0.1.0" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+libc = "0.2"
+percent-encoding = "2"
+wry = "0.57.4"
+
+[target.'cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))'.dependencies]
+rquickjs = { version = "0.11.0", features = ["bindgen"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-tauri-plugin-ios-player = { path = "../native/ios-player" }
+tauri-plugin-ios-player = { path = "../native/ios-player", version = "0.1.0" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+keyring = { version = "3", features = ["apple-native"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes"] }
+percent-encoding = "2"
+wry = "0.57.4"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 tauri-plugin-window-state = "=2.4.1"
@@ -74,23 +103,27 @@ objc2 = "0.6"
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 winreg = "0.55"
-webview2-com = "0.38.2"
+webview2-com = "0.39"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-windows = { version = "0.61", features = [
+windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[profile.dev]
+# Dev/test builds only need symbols for logs and panics; DWARF is the largest
+# part of target/debug, so leave it out of local tooling builds.
+debug = 0
 
 [profile.release]
 strip = true
 lto = "thin"
 codegen-units = 1
 opt-level = "s"
-
-[patch.crates-io]
-# Keep the UIScene configuration alive until UIKit retains the delegate result.
-tao = { path = "vendor/tao" }

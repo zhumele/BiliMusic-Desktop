@@ -13,8 +13,8 @@ from pathlib import Path
 from unittest.mock import Mock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from publish_release import ApiError, Publisher, deploy_site, stage_website_apks, public_download, publication_lock, release_content_type, fingerprint, cached_downloads_valid
-from release_packages import validate_bundle, verify_android_bridge, verify_android_libraries
+from publish_release import ApiError, GiteeUploadRejected, Publisher, deploy_site, stage_website_apks, public_download, publication_lock, release_content_type, fingerprint, cached_downloads_valid
+from release_packages import validate_bundle, verify_android_bridge, verify_android_libraries, verify_android_size
 from prepare_release import prepare
 
 
@@ -22,7 +22,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_universal_car_patch_keeps_both_existing_update_ids_on_one_asset(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            version, source = '0.4.2', 'a' * 40
+            version, source = '0.5.0', 'a' * 40
             name = f'BiliMusic_{version}_Android_LargeScreen_universal.apk'
             data = b'universal car build'
             (root / name).write_bytes(data)
@@ -33,7 +33,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 version=version, source=source, validation={}, platforms=[package],
             )))
             for name in ['THIRD_PARTY_NOTICES.md', 'qrc-codec-MIT.txt', 'notes.md']:
-                (root / name).write_text('# BiliMusic 0.4.2')
+                (root / name).write_text('# BiliMusic 0.5.0')
             (root / 'THIRD_PARTY_LICENSES-Android-Large-Screen.json').write_text(json.dumps(
                 dict(version=version, sourceCommit=source),
             ))
@@ -43,7 +43,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 for key in ('android', 'android-large-armv7', 'android-large')
             ])
             ota = dict(version=version, platforms={})
-            output = prepare(root, {}, root / 'notes.md', root / 'staged', 'car-build-4', previous, ota, ['Universal APK'])
+            output = prepare(root, {}, root / 'notes.md', root / 'staged', 'build4-car', previous, ota, ['Universal APK'])
             verifier = Mock()
             plan = validate_bundle(output, verifier)
             phone, legacy, main = plan['manifest']['platforms']
@@ -51,6 +51,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertEqual(legacy | {'id': 'android-large'}, main)
             self.assertEqual(main['build'], 4)
             self.assertEqual(main['architecture'], 'ARM64 / ARMv7')
+            self.assertEqual(main['file'], 'BiliMusic_0.5.0_build4-car_Android_LargeScreen_universal.apk')
+            self.assertEqual((main['size'], main['sha256']), (len(data), package['sha256']))
+            for channel in main['channels']:
+                self.assertTrue(channel['url'].endswith('/' + main['file']))
             self.assertEqual(plan['manifest']['history'][0]['changes'], ['Universal APK', 'Earlier update'])
             self.assertEqual([a['name'] for a in plan['assets'] if a['binary']], [main['file']])
             self.assertEqual((output / 'SHA256SUMS.txt').read_text().count(main['file']), 1)
@@ -72,6 +76,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
                         verify_android_libraries(archive, 'universal')
                 else:
                     verify_android_libraries(archive, 'universal')
+
+    def test_size_limit_is_higher_only_for_the_universal_apk(self):
+        mib = 1024 * 1024
+        for arch, limit in [('arm64', 40), ('armv7', 40), ('universal', 60)]:
+            verify_android_size(limit * mib - 1, arch)
+            with self.assertRaisesRegex(ValueError, f'{limit} MiB'):
+                verify_android_size(limit * mib, arch)
 
     def test_android_release_keeps_tauri_plugin_manager_for_jni(self):
         player_bridge = b'\0'.join(
@@ -384,11 +395,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
             publisher.api = Mock(side_effect=[{'conclusion': 'success', 'head_sha': source}, {'conclusion': 'success', 'head_sha': prior}])
             publisher.check_ci()
 
-    def test_multi_architecture_bundle_keeps_all_twelve_installers_and_notice_identities(self):
+    def test_multi_architecture_bundle_keeps_installers_and_notice_identities(self):
         from release_packages import package_id, license_name
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); version, source = '0.3.5', 'a' * 40
-            specs = [('macOS','arm64','.dmg'),('macOS','x64','.dmg'),('Windows','x64','.exe'),('Windows','arm64','.exe'),('Android','arm64','.apk'),('Android Large Screen','arm64','.apk'),('Android Large Screen','armv7','.apk'),('iOS','arm64','.ipa'),('HarmonyOS NEXT','arm64','.hap')] + [('Linux',a,e) for a in ['x64','arm64'] for e in ['.AppImage','.deb']]
+            specs = [('macOS','arm64','.dmg'),('macOS','x64','.dmg'),('Windows','x64','.exe'),('Windows','arm64','.exe'),('Android','arm64','.apk'),('Android Large Screen','arm64','.apk'),('Android Large Screen','armv7','.apk'),('iOS','arm64','.ipa'),('HarmonyOS NEXT','arm64','.hap')] + [('Linux',a,e) for a in ['x64'] for e in ['.AppImage','.deb']]
             packages = []
             for platform, arch, extension in specs:
                 name = f'BiliMusic_{version}_{platform.replace(" ", "_")}_{arch}{extension}'; data = name.encode()
@@ -401,10 +412,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
             for name in ['THIRD_PARTY_NOTICES.md','qrc-codec-MIT.txt','notes.md']:(root/name).write_text('# BiliMusic 0.3.5')
             output=prepare(root,dict(version=version,platforms=entries,history=[{'version':version}]),root/'notes.md',root/'publish','stable',{'version':'0.3.4'})
             plan=validate_bundle(output,Mock())
-            self.assertEqual(len([a for a in plan['assets'] if a['binary']]),13)
-            self.assertEqual(len({p['id'] for p in plan['manifest']['platforms']}),13)
-            self.assertEqual(len({p['file'] for p in plan['manifest']['platforms']}),13)
-            self.assertIn('mac-intel',plan['platformSources']);self.assertIn('linux-arm64-deb',plan['platformSources'])
+            self.assertEqual(len([a for a in plan['assets'] if a['binary']]),11)
+            self.assertEqual(len({p['id'] for p in plan['manifest']['platforms']}),11)
+            self.assertEqual(len({p['file'] for p in plan['manifest']['platforms']}),11)
+            self.assertIn('mac-intel',plan['platformSources']);self.assertIn('linux-x64-deb',plan['platformSources'])
 
     def test_six_platform_bundle_includes_a_separate_large_screen_package(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -610,6 +621,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             publisher = Publisher({'version': '0.3.4', 'source': 'a' * 40, 'revision': 'stable', 'assets': [{'name': 'app.apk', 'binary': True}]}, {}, directory)
             publisher.check_ci = Mock()
+            publisher.check_gitee_capacity = Mock()
             publisher.release = Mock(side_effect=lambda channel: {'id': channel})
             publisher.list_assets = Mock(return_value=[])
             barrier = threading.Barrier(2)
@@ -622,6 +634,72 @@ class ReleaseWorkflowTests(unittest.TestCase):
             recorded = json.loads((Path(directory) / 'report.json').read_text())
             self.assertTrue(all(channel + str(i) in recorded for channel in ('github', 'gitee') for i in range(15)))
             self.assertEqual(recorded['staged']['binaryAssets'], 2)
+
+    def test_gitee_capacity_counts_all_releases_and_only_new_bytes_on_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = {'version': '0.4.7', 'tag': 'v0.4.7', 'source': 'a' * 40, 'revision': 'stable', 'assets': [
+                {'name': 'app.apk', 'size': 50, 'binary': True},
+                {'name': 'SHA256SUMS.txt', 'size': 10, 'binary': False},
+                {'name': 'license.json', 'size': 100, 'binary': False},
+            ]}
+            publisher = Publisher(plan, {}, directory)
+            publisher.api = Mock(side_effect=[
+                [{'id': index, 'tag_name': f'v0.3.{index}'} for index in range(1, 101)],
+                *([[]] * 99), [{'id': 1, 'name': 'older.apk', 'size': 120}],
+                [{'id': 101, 'tag_name': plan['tag']}],
+                [{'id': 2, 'name': 'app.apk', 'size': 50}, {'id': 3, 'name': 'SHA256SUMS.txt', 'size': 6}],
+            ])
+            documents = {'name': 'RELEASE_DOCUMENTS.tar.xz', 'size': 25, 'binary': False}
+            result = publisher.check_gitee_capacity(documents)
+            self.assertEqual(result['releaseAttachmentBytes'], 176)
+            self.assertEqual(result['additionalBytes'], 29)
+            self.assertEqual(result['projectedBytes'], 205)
+            self.assertEqual(result['attachmentCount'], 3)
+            self.assertIn('/releases?per_page=100&page=2', [call.args[1] for call in publisher.api.call_args_list])
+            self.assertTrue(all(len(call.args) == 2 for call in publisher.api.call_args_list))
+
+    def test_capacity_failure_stops_before_creating_releases_or_uploading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = {'version': '0.4.7', 'tag': 'v0.4.7', 'source': 'a' * 40, 'revision': 'stable', 'assets': [
+                {'name': 'app.apk', 'size': 10, 'binary': True},
+            ]}
+            publisher = Publisher(plan, {}, directory)
+            publisher.api = Mock(side_effect=[
+                [{'id': 1, 'tag_name': 'v0.4.6'}], [{'id': 2, 'name': 'old.apk', 'size': 999_999_995}],
+            ])
+            publisher.check_ci = Mock()
+            publisher.release = Mock()
+            publisher.stage_asset = Mock()
+            with self.assertRaisesRegex(ValueError, 'Gitee needs 5 more bytes'):
+                publisher.stage()
+            publisher.check_ci.assert_not_called()
+            publisher.release.assert_not_called()
+            publisher.stage_asset.assert_not_called()
+            self.assertFalse(publisher.report['giteeCapacity']['fitsVisibleInventory'])
+
+    def test_oversized_gitee_file_is_reported_before_requesting_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = {'version': '0.4.7', 'tag': 'v0.4.7', 'source': 'a' * 40, 'revision': 'stable', 'assets': [
+                {'name': 'large.AppImage', 'size': 100_000_001, 'binary': True},
+            ]}
+            publisher = Publisher(plan, {}, directory)
+            publisher.api = Mock()
+            with self.assertRaisesRegex(ValueError, 'exceeds 100 MB: large.AppImage'):
+                publisher.check_gitee_capacity(None)
+            publisher.api.assert_not_called()
+
+    def test_gitee_upload_rejection_reports_attachment_and_does_not_resend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            asset = {'name': 'app.apk', 'size': 3, 'sha256': hashlib.sha256(b'apk').hexdigest(), 'binary': True}
+            publisher = Publisher({'version': '0.4.7', 'source': 'a' * 40, 'revision': 'stable'}, {}, directory)
+            assets = publisher.work / 'assets'
+            assets.mkdir()
+            (assets / asset['name']).write_bytes(b'apk')
+            publisher.list_assets = Mock(return_value=[])
+            publisher.api = Mock(side_effect=ApiError('gitee', 'POST', '/releases/1/attach_files', 400))
+            with self.assertRaisesRegex(GiteeUploadRejected, 'HTTP 400; app.apk .*Check Gitee repository attachment usage'):
+                publisher.stage_asset('gitee', {'id': 1}, asset)
+            publisher.api.assert_called_once()
 
     def test_fast_public_proof_requires_the_exact_staged_attachment(self):
         with tempfile.TemporaryDirectory() as directory:

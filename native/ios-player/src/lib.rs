@@ -6,6 +6,16 @@ use tauri::{
 tauri::ios_plugin_binding!(init_plugin_ios_player);
 struct Credentials<R: Runtime>(tauri::plugin::PluginHandle<R>);
 
+pub fn extension_clipboard<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    app.state::<Credentials<R>>()
+        .0
+        .run_mobile_plugin("extension_clipboard", payload)
+        .map_err(|_| "无法访问 iOS 剪贴板".into())
+}
+
 pub async fn diagnostic_environment<R: Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Option<serde_json::Value> {
@@ -47,6 +57,38 @@ pub async fn export_download<R: Runtime>(
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub async fn netease_web_login<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<Option<(String, String)>, String> {
+    let response: serde_json::Value = app
+        .state::<Credentials<R>>()
+        .0
+        .run_mobile_plugin_async("netease_web_login", serde_json::json!({}))
+        .await
+        .map_err(|_| "无法打开网易云登录页".to_owned())?;
+    if response.is_null() {
+        return Ok(None);
+    }
+    let music_u = response
+        .get("musicU")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "网易云登录没有返回有效会话".to_owned())?;
+    let csrf = response
+        .get("csrf")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    Ok(Some((music_u.to_owned(), csrf.to_owned())))
+}
+
+pub async fn cancel_netease_web_login<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
+    app.state::<Credentials<R>>()
+        .0
+        .run_mobile_plugin_async("cancel_netease_web_login", serde_json::json!({}))
+        .await
+        .map_err(|_| "无法关闭网易云登录页".to_owned())
 }
 
 pub fn init<R: Runtime>() -> TauriPlugin<R> {

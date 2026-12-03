@@ -39,6 +39,11 @@ while [ -n "$queue" ]; do
     # 优先取 sysroot 里的同名库，保证与构建环境一致
     src="$SYS_LIBDIR/$name"
     [ -e "$src" ] || src="$dep"
+    # 已经解析到目标位置的同一个文件时跳过，否则 cp 在 set -e 下会中止整个收集
+    if [ -e "$LIB_DIR/$name" ] && [ "$(readlink -f "$src")" = "$(readlink -f "$LIB_DIR/$name")" ]; then
+      queue="$queue $LIB_DIR_ABS/$name"
+      continue
+    fi
     # 解析成真实文件后递归，.so 名字与 SONAME 不一致时也不会漏
     cp -L "$src" "$LIB_DIR/$name"
     real=$(readlink -f "$src")

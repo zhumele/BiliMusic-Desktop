@@ -2,10 +2,12 @@ use super::account::check_account_session;
 use crate::domain::track::SourceIdentity;
 use crate::infrastructure::database::Database;
 use crate::infrastructure::media_proxy::MediaProxy;
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+use crate::infrastructure::providers::bilibili::FeedPage;
 pub(super) use crate::infrastructure::providers::bilibili::valid_bvid;
 use crate::infrastructure::providers::bilibili::{
-    BilibiliProvider, CommentItem, CommentPage, DanmakuItem, FeedPage, PlaybackSource,
-    ProviderError, RequestPriority, SearchPage, VideoPart, VideoParts, VideoSource,
+    BilibiliProvider, CommentItem, CommentPage, DanmakuItem, PlaybackSource, ProviderError,
+    RequestPriority, SearchPage, VideoDescription, VideoPart, VideoParts, VideoSource,
 };
 use crate::infrastructure::providers::lrclib::{LrclibProvider, LyricCandidate};
 use crate::infrastructure::providers::music_catalog::{CatalogCandidate, MusicCatalogProvider};
@@ -21,7 +23,7 @@ use crate::infrastructure::repositories::playlists::{
 };
 use crate::infrastructure::repositories::search_history::SearchHistoryRepository;
 use crate::interface::error::CommandError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 
 #[derive(Serialize)]
@@ -148,6 +150,38 @@ pub fn library_update_metadata(
 }
 
 #[tauri::command]
+pub fn library_history_presence(
+    database: State<'_, Database>,
+    expected_account_session: String,
+) -> Result<crate::sync::HistoryPresence, CommandError> {
+    crate::sync::history_presence(&database, &expected_account_session)
+        .map_err(|error| CommandError::new("sync_error", error, true))
+}
+
+#[tauri::command]
+pub async fn library_remove_history(
+    database: State<'_, Database>,
+    sync: State<'_, crate::sync::SyncState>,
+    expected_account_session: String,
+    track_ids: Vec<String>,
+) -> Result<usize, CommandError> {
+    validate_history_ids(&track_ids)?;
+    crate::sync::remove_history(&database, &sync, &track_ids, &expected_account_session)
+        .await
+        .map_err(|error| CommandError::new("sync_error", error, true))
+}
+
+fn validate_history_ids(ids: &[String]) -> Result<(), CommandError> {
+    if ids.is_empty() {
+        return Err(CommandError::validation("请先选择要删除的播放记录"));
+    }
+    if ids.len() > 1000 {
+        return Err(CommandError::validation("一次最多删除 1000 条播放记录"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn bili_search_suggestions(
     provider: State<'_, BilibiliProvider>,
     keyword: String,
@@ -188,6 +222,7 @@ pub async fn bili_search(
     result.map_err(CommandError::bilibili)
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[tauri::command]
 pub async fn bili_personalized_feed(
     provider: State<'_, BilibiliProvider>,
@@ -419,6 +454,20 @@ pub fn playlist_delete(
 }
 
 #[tauri::command]
+pub async fn bili_video_description(
+    provider: State<'_, BilibiliProvider>,
+    bvid: String,
+) -> Result<VideoDescription, CommandError> {
+    if !valid_bvid(&bvid) {
+        return Err(CommandError::validation("无效的 BV 号"));
+    }
+    provider
+        .video_description(&bvid)
+        .await
+        .map_err(CommandError::bilibili)
+}
+
+#[tauri::command]
 pub async fn bili_video_parts(
     provider: State<'_, BilibiliProvider>,
     database: State<'_, Database>,
@@ -450,13 +499,12 @@ pub async fn bili_video_parts(
             }
             error => CommandError::audio_source(error),
         })?;
-    if let Ok(connection) = database.0.lock() {
-        if session.is_some()
-            && crate::infrastructure::database::account_session(&connection).ok() == session
-        {
-            // Cache source names separately from user edits; never create history or favorites.
-            let _ = crate::sync::cache_source_titles(&connection, &detail);
-        }
+    if let Ok(connection) = database.0.lock()
+        && session.is_some()
+        && crate::infrastructure::database::account_session(&connection).ok() == session
+    {
+        // Cache source names separately from user edits; never create history or favorites.
+        let _ = crate::sync::cache_source_titles(&connection, &detail);
     }
     Ok(detail)
 }
@@ -498,24 +546,28 @@ pub async fn bili_playback_source(
     if !valid_bvid(&bvid) || cid <= 0 {
         return Err(CommandError::validation("无效的播放源标识"));
     }
-    let quality = {
+    let (quality, session) = {
         let c = database
             .0
             .lock()
             .map_err(|_| CommandError::database("数据库正忙"))?;
-        crate::interface::media::preferences(&c).map_err(CommandError::database)?
+        (
+            crate::interface::media::preferences(&c).map_err(CommandError::database)?,
+            crate::infrastructure::database::account_session(&c).map_err(CommandError::database)?,
+        )
     };
     let mut source = provider
         .playback_source_with_quality(&bvid, cid, quality.audio_id)
         .await
         .map_err(CommandError::bilibili)?;
     source.audio_url = media_proxy
-        .register_audio(
+        .register_scoped_audio(
             &format!("bilibili:{bvid}:{cid}"),
             &bvid,
             cid,
             quality.audio_id,
             source.clone(),
+            Some(&session),
         )
         .await;
     source.backup_urls.clear();
@@ -553,12 +605,13 @@ pub async fn bili_warm_playback(
         .map(|s| (s.quality_id, s))
         .unwrap_or((quality.audio_id, source));
     let url = media_proxy
-        .register_audio(
+        .register_scoped_audio(
             &format!("bilibili:{bvid}:{cid}"),
             &bvid,
             cid,
             quality,
             source,
+            None,
         )
         .await;
     media_proxy
@@ -568,17 +621,30 @@ pub async fn bili_warm_playback(
     Ok(())
 }
 
+/// Arguments for [`bili_video_source_v2`].
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BiliVideoSourceRequest {
+    pub bvid: String,
+    pub cid: i64,
+    pub refresh: Option<bool>,
+    pub compatible: Option<bool>,
+}
+
 #[tauri::command]
-pub async fn bili_video_source<R: tauri::Runtime>(
+pub async fn bili_video_source_v2<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     database: State<'_, Database>,
     provider: State<'_, BilibiliProvider>,
     media_proxy: State<'_, MediaProxy>,
-    bvid: String,
-    cid: i64,
-    refresh: Option<bool>,
-    compatible: Option<bool>,
+    request: BiliVideoSourceRequest,
 ) -> Result<VideoSource, CommandError> {
+    let BiliVideoSourceRequest {
+        bvid,
+        cid,
+        refresh,
+        compatible,
+    } = request;
     if !valid_bvid(&bvid) || cid <= 0 {
         return Err(CommandError::validation("无效的视频源标识"));
     }
@@ -617,6 +683,41 @@ pub async fn bili_video_source<R: tauri::Runtime>(
         .await;
     source.video_url = media_proxy.platform_video_url(url, &source.codecs).await;
     Ok(source)
+}
+
+/// Deprecated flat-argument form of [`bili_video_source_v2`], kept for plugin
+/// and older frontend builds. New callers must use the `_v2` command.
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "deprecated flat IPC shim; use bili_video_source_v2"
+)]
+pub async fn bili_video_source<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    database: State<'_, Database>,
+    provider: State<'_, BilibiliProvider>,
+    media_proxy: State<'_, MediaProxy>,
+    bvid: String,
+    cid: i64,
+    refresh: Option<bool>,
+    compatible: Option<bool>,
+) -> Result<VideoSource, CommandError> {
+    eprintln!(
+        "[deprecated] bili_video_source is deprecated; use bili_video_source_v2 with a request object"
+    );
+    bili_video_source_v2(
+        app,
+        database,
+        provider,
+        media_proxy,
+        BiliVideoSourceRequest {
+            bvid,
+            cid,
+            refresh,
+            compatible,
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -763,25 +864,24 @@ pub async fn lyrics_search(
                     })
             })
     };
-    if !force_refresh.unwrap_or(false) {
-        if let Some((candidates, true)) = &cached {
-            return Ok(LyricSearchResult {
-                candidates: candidates.clone(),
-                warning: None,
-            });
-        }
+    if !force_refresh.unwrap_or(false)
+        && let Some((candidates, true)) = &cached
+    {
+        return Ok(LyricSearchResult {
+            candidates: candidates.clone(),
+            warning: None,
+        });
     }
     match provider.search(title, artist.as_deref()).await {
         Ok(result) => {
             // Never retain a partial search as a fresh, all-source cache entry.
-            if result.complete() && !result.candidates.is_empty() {
-                if let Ok(json) = serde_json::to_string(&result.candidates) {
-                    if json.len() <= 2_000_000 {
-                        if let Ok(connection) = database.0.lock() {
-                            let _ = LyricsRepository::cache_search(&connection, &key, &json);
-                        }
-                    }
-                }
+            if result.complete()
+                && !result.candidates.is_empty()
+                && let Ok(json) = serde_json::to_string(&result.candidates)
+                && json.len() <= 2_000_000
+                && let Ok(connection) = database.0.lock()
+            {
+                let _ = LyricsRepository::cache_search(&connection, &key, &json);
             }
             let warning = result.warning();
             Ok(LyricSearchResult {
@@ -906,14 +1006,14 @@ pub fn lyrics_save(
     {
         return Err(CommandError::validation("歌曲尚未加入资料库"));
     }
-    if !manual.unwrap_or(false) {
-        if let Some(existing) =
+    if !manual.unwrap_or(false)
+        && let Some(existing) =
             LyricsRepository::get(&connection, &track_id).map_err(CommandError::database)?
-        {
-            if existing.selected_manually || !existing.raw_text.is_empty() {
-                return Ok(existing);
-            }
-        }
+        && (existing.selected_manually
+            || existing.provider_lyric_id == "cleared"
+            || !existing.raw_text.is_empty())
+    {
+        return Ok(existing);
     }
     LyricsRepository::save(&connection, &track_id, &lyrics, manual.unwrap_or(false))
         .map_err(CommandError::database)
@@ -1056,8 +1156,26 @@ pub async fn app_open_download_page(app: tauri::AppHandle) -> Result<(), Command
 }
 
 #[tauri::command]
+pub async fn app_open_release_notes(app: tauri::AppHandle) -> Result<(), CommandError> {
+    open_external_page(&app, crate::infrastructure::updates::RELEASE_NOTES_PAGE).await
+}
+
+#[tauri::command]
 pub async fn bili_open_verification_page(app: tauri::AppHandle) -> Result<(), CommandError> {
     open_external_page(&app, "https://www.bilibili.com/").await
+}
+
+#[tauri::command]
+pub async fn feedback_open_link(
+    app: tauri::AppHandle,
+    destination: &str,
+) -> Result<(), CommandError> {
+    let url = match destination {
+        "author" => "https://space.bilibili.com/295967580",
+        "website" => "https://bilimusic.cn/",
+        _ => return Err(CommandError::validation("未知的联系入口")),
+    };
+    open_external_page(&app, url).await
 }
 
 async fn open_external_page(app: &tauri::AppHandle, url: &'static str) -> Result<(), CommandError> {

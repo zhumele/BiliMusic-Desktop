@@ -149,3 +149,49 @@ fnos/
 ## 8. 审批要点
 
 批准后按 `tasks.md` 顺序执行；Step 0（spike）若失败将先回报再切换 D1-Alt。
+
+---
+
+## 9. 上游 0.5.1 同步（第二阶段）
+
+### 9.1 差异面
+
+上游 `0.4.6 → 0.5.1` 跨 233 个提交，Rust 侧 88 个文件、约 +26,368 行，新增了整套插件子系统
+（`infrastructure/plugins/*`、`interface/plugin_*`、`plugin_runtime/`）、反馈工单、离线媒体与离线字幕、
+听歌统计上报。`#[tauri::command]` 数量由 **161 增至 236**，命令注册表总数 252 条。
+
+关键结构变化：0.5.1 把命令注册表内联回 `run().invoke_handler(...)`，并要求新增托管状态
+（`PluginRegistry`、`OfflineMedia`、`HotSearchProvider` 等）。我们的 fnOS 适配是
+`register_commands()` 拆分 + MockRuntime 承载无窗口 App，因此必须重新拆分并补齐托管状态。
+
+### 9.2 契约保持（不得漂移）
+
+| 契约 | 内容 |
+|---|---|
+| Rust 命令注册 | `#[cfg(not(feature="server"))] register_commands(Builder<Wry>)` / `#[cfg(feature="server")] register_commands<R: Runtime>(Builder<R>)` 两份，`run()` 只调用它，禁止再内联 `invoke_handler` |
+| 前端平台符号 | `platform.ts` 必须同时导出 `isWebShell`、`isNativeMobile`、`isMobile`、`supportsSafeAreaTweak`、`externalDesktopPlugins` |
+| 原生播放分支 | 一切走原生播放器插件的分支用 `isNativeMobile`；布局是否移动端用 `isMobile` |
+| web 构建注入 | `VITE_BILIMUSIC_SHELL='web'` 由 vite web 模式注入，shim alias 覆盖 5 个 `@tauri-apps/*` 模块 |
+| 版本策略 | fpk `version` 与上游 `package.json` 版本号对齐（本次均为 0.5.1），避免应用内更新把 fnOS 包降级 |
+
+### 9.3 构建环境（实测）
+
+主机本身**没有** webkit2gtk/gtk 开发包（`pkg-config --exists webkit2gtk-4.1` 失败），也没有 Docker，
+因此走「解包 dev sysroot + 宿主 toolchain」路线，由 `scripts/build-server-local.sh` 统一收口：
+
+```sh
+SYSROOT=<workspace>/sysroot ./scripts/build-server-local.sh          # debug
+RELEASE=1 SYSROOT=<workspace>/sysroot ./scripts/build-server-local.sh # release
+```
+
+脚本内部导出的关键变量：`PKG_CONFIG_PATH`（sysroot 的 pkgconfig）、`PKG_CONFIG_SYSROOT_DIR`、
+`PKG_CONFIG_ALLOW_CROSS=1`、`CARGO_TARGET_DIR=target-linux`、`RUSTUP_HOME`/`CARGO_HOME` 指向工作区。
+默认 `-j 2`（宿主 7G 内存，并行度高易 OOM）。
+
+### 9.4 待确认参数
+
+| 参数 | 现状 |
+|---|---|
+| 安装方式 | 本会话无 root、`appcenter-cli` 因 `rpcbroker` 权限被拒；需用户授权 `fnos-cli app install-fpk` 或自行在应用中心安装 |
+| arm 架构 | 本次只产出 x86（`platform=x86`）；arm 需同架构构建机 |
+| 应用中心上架 | 未评估，本次为本地 fpk |

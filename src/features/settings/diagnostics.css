@@ -4,7 +4,7 @@
 .diagnostics-environment, .diagnostics-notice {
   margin: 0 0 12px;
   color: var(--muted);
-  font-size: .85rem;
+  font-size: var(--text-rem-0-85);
   overflow-wrap: anywhere;
 }
 .diagnostics-filters, .diagnostics-actions {
@@ -27,7 +27,7 @@
   cursor: pointer;
   white-space: nowrap;
 }
-.diagnostics-dialog button[aria-pressed="true"] {
+.diagnostics-filters button[aria-pressed="true"] {
   background: var(--panel-raised);
   color: var(--cyan);
   border-color: currentColor;
@@ -59,7 +59,7 @@
   align-items: center;
   padding: 8px 2px;
   border-bottom: 1px solid var(--line);
-  font-size: .85rem;
+  font-size: var(--text-rem-0-85);
 }
 .diagnostics-timeline li:last-child { border-bottom: 0; }
 .diagnostics-timeline li time, .diagnostics-timeline li small {
@@ -69,29 +69,28 @@
 .diagnostics-timeline li small:empty { display: none; }
 .diagnostics-timeline li small {
   display: block;
+  overflow-wrap: break-word;
   overflow-wrap: anywhere;
 }
 .diagnostics-timeline li[data-outcome="failed"] strong { color: var(--coral, var(--ink)); }
 .diagnostics-timeline p { margin: 14px 0; color: var(--muted); }
 .diagnostics-actions { justify-content: flex-end; }
+.diagnostics-actions .diagnostics-feedback-button {
+  border-color: var(--cyan);
+  color: var(--cyan);
+}
 .diagnostics-notice { margin: 8px 0 0; }
 
 
 .diagnostics-settings-actions {
   display: flex;
   flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 6px;
+  justify-content: flex-start;
 }
-.diagnostics-settings-feedback {
-  grid-column: 2 / -1;
-  text-align: end;
-}
+.diagnostics-settings-actions button { min-height:36px;margin:0 6px 6px 0;font-size:var(--text-12); }
+.diagnostics-settings-feedback { display:block;margin-top:4px; }
 @media (max-width: 430px) {
   .diagnostics-filters button { padding-inline: 7px; }
-  .diagnostics-environment { font-size: .8rem; }
-  .settings-card .diagnostics-settings-actions {
-    grid-column: 2 / -1;
-    justify-content: flex-start;
-  }
+  .diagnostics-environment { font-size: var(--text-rem-0-8); }
+  .diagnostics-settings-actions button { min-height:44px; }
 }

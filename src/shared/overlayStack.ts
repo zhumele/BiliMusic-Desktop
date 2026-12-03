@@ -1,8 +1,18 @@
-import type { SlideTiming } from './slideNavigation'
+import type {SlideTiming} from './slideNavigation'
 
-type BackSlide = { element: HTMLElement; timing: SlideTiming }
-type Overlay = { element: HTMLElement; dismiss: (timing?: SlideTiming) => void }
+type BackSlide = {element: HTMLElement; timing: SlideTiming}
+type Overlay = {element: HTMLElement; dismiss: (timing?: SlideTiming) => void}
 const layers: Overlay[] = []
+const presenceListeners = new Set<() => void>()
+
+export const hasActiveOverlay = (except?: HTMLElement | null) => layers.some(layer => layer.element !== except)
+
+export function subscribeOverlayPresence(listener: () => void) {
+  presenceListeners.add(listener)
+  return () => {
+    presenceListeners.delete(listener)
+  }
+}
 
 export function registerOverlay(element: HTMLElement, dismiss: Overlay['dismiss'], raise = false) {
   if (raise) {
@@ -13,22 +23,24 @@ export function registerOverlay(element: HTMLElement, dismiss: Overlay['dismiss'
     }
     element.style.zIndex = String(z)
   }
-  const layer = { element, dismiss }
+  const layer = {element, dismiss}
   layers.push(layer)
+  for (const listener of presenceListeners) listener()
   return () => {
     const index = layers.indexOf(layer)
-    if (index >= 0) layers.splice(index, 1)
+    if (index >= 0) {
+      layers.splice(index, 1)
+      for (const listener of presenceListeners) listener()
+    }
   }
 }
 
 export function isTopOverlay(element: HTMLElement | null) {
-  return element === layers.at(-1)?.element
+  return (element ?? undefined) === layers.at(-1)?.element
 }
 
 export function dispatchBack(slide?: BackSlide) {
-  return !window.dispatchEvent(slide
-    ? new CustomEvent<BackSlide>('bilimusic-back', { cancelable: true, detail: slide })
-    : new Event('bilimusic-back', { cancelable: true }))
+  return !window.dispatchEvent(slide ? new CustomEvent<BackSlide>('bilimusic-back', {cancelable: true, detail: slide}) : new Event('bilimusic-back', {cancelable: true}))
 }
 
 export function installOverlayBack() {
@@ -43,9 +55,9 @@ export function installOverlayBack() {
   })
 }
 
-const locks = new WeakMap<HTMLElement, { count: number; original: boolean }>()
+const locks = new WeakMap<HTMLElement, {count: number; original: boolean}>()
 export function lockDialogBackground(root: HTMLElement) {
-  const state = locks.get(root) || { count: 0, original: Boolean(root.hasAttribute?.('inert') || root.inert) }
+  const state = locks.get(root) || {count: 0, original: Boolean(root.hasAttribute?.('inert') || root.inert)}
   state.count++
   locks.set(root, state)
   root.toggleAttribute?.('inert', true)

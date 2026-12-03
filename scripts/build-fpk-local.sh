@@ -64,12 +64,23 @@ PY
 mkdir -p "$OUT_DIR"
 BUILD_DIR="$(mktemp -d)"
 trap 'rm -rf "$BUILD_DIR"' EXIT
+# 未导入开发者证书时 fnpack 会直接失败（Developer certificate is not configured）。
+# 本地装机测试用官方提供的 --nosign；需要正式签名时传入 FNPACK_SIGN_ARGS。
+SIGN_ARGS="${FNPACK_SIGN_ARGS:---nosign}"
+# shellcheck disable=SC2086
 (
   cd "$BUILD_DIR"
-  fnpack build --directory "$PKG_DIR"
+  # fnpack build 失败时退出码仍为 0（实测），必须校验输出内容与产物是否存在。
+  fnpack build --directory "$PKG_DIR" $SIGN_ARGS 2>&1 | tee "$BUILD_DIR/fnpack.log"
 )
+if ! grep -q "Packing successfully" "$BUILD_DIR/fnpack.log"; then
+  echo "fnpack build 失败（未出现 Packing successfully）：" >&2
+  tail -n 20 "$BUILD_DIR/fnpack.log" >&2
+  exit 1
+fi
 built="$(find "$BUILD_DIR" -maxdepth 1 -name '*.fpk' -print | head -n 1)"
 [ -n "$built" ] || { echo "fnpack 完成但没有找到 .fpk" >&2; exit 1; }
+[ -s "$built" ] || { echo "产物 $built 为空" >&2; exit 1; }
 
 TARGET="$OUT_DIR/bilimusic-$VERSION-$PLATFORM.fpk"
 mv "$built" "$TARGET"

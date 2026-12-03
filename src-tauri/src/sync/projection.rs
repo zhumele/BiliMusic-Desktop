@@ -1,6 +1,6 @@
 //! Canonical business projection shared by every platform. Received facts never become new edits.
 use super::{
-    causal::{self, Cell, Document, Domain},
+    causal::{self, Cell, Document, Domain, Register},
     model::{Record, Snapshot, text},
     storage,
 };
@@ -129,15 +129,15 @@ pub fn capture(c: &Connection, uid: &str, history: bool) -> Result<View, String>
         {
             let (id, order, rowid) = row.map_err(err)?;
             let entity = format!("{kind}:{id}");
-            if snapshot.records.contains_key(&entity) {
-                if let Some(order) = order {
-                    let order = if kind == "linkedFolder" {
-                        order
-                    } else {
-                        canonical_stamp(&order, rowid, &entity)
-                    };
-                    all.insert(causal::key(&entity, "__order"), Cell::Value(order.into()));
-                }
+            if snapshot.records.contains_key(&entity)
+                && let Some(order) = order
+            {
+                let order = if kind == "linkedFolder" {
+                    order
+                } else {
+                    canonical_stamp(&order, rowid, &entity)
+                };
+                all.insert(causal::key(&entity, "__order"), Cell::Value(order.into()));
             }
         }
     }
@@ -171,6 +171,158 @@ pub fn delta(before: &Facts, after: &Facts, domain: Domain) -> Result<Facts, Str
     complete_lyric_selection(&mut delta, after)?;
     complete_matched_metadata(&mut delta, after)?;
     Ok(delta)
+}
+
+pub(super) fn history_cutoff_key(entity: &str) -> String {
+    causal::key(&format!("historyDelete:{entity}"), "cutoff")
+}
+
+fn history_time(value: &Cell) -> Option<&str> {
+    let Cell::Value(value) = value else {
+        return None;
+    };
+    value
+        .as_str()
+        .filter(|time| super::model::valid_history_time(time))
+}
+
+fn replay_after_delete<'a>(
+    registers: &'a BTreeMap<String, Register>,
+    entity: &str,
+    presence: &Register,
+) -> Option<&'a str> {
+    let deleted = presence
+        .values
+        .iter()
+        .filter(|candidate| candidate.cell == Cell::Value(false.into()));
+    let cutoffs = registers.get(&history_cutoff_key(entity))?;
+    let mut cutoff = "";
+    for removal in deleted {
+        let time = cutoffs
+            .values
+            .iter()
+            .find(|candidate| candidate.dot == removal.dot)?;
+        cutoff = cutoff.max(history_time(&time.cell)?);
+    }
+    registers
+        .get(&causal::key(entity, "playedAt"))?
+        .values
+        .iter()
+        .filter_map(|candidate| history_time(&candidate.cell))
+        .filter(|time| *time > cutoff)
+        .max()
+}
+
+pub(super) fn hidden_history_tracks(registers: &BTreeMap<String, Register>) -> Vec<String> {
+    registers
+        .iter()
+        .filter_map(|(key, presence)| {
+            let (entity, field) = serde_json::from_str::<(String, String)>(key).ok()?;
+            let id = entity.strip_prefix("history:")?;
+            if field != "__present"
+                || !presence
+                    .values
+                    .iter()
+                    .any(|v| v.cell == Cell::Value(false.into()))
+            {
+                return None;
+            }
+            replay_after_delete(registers, &entity, presence)
+                .is_none()
+                .then(|| id.to_owned())
+        })
+        .collect()
+}
+
+pub(super) fn history_resume<'a>(
+    registers: &'a BTreeMap<String, Register>,
+    id: &str,
+) -> Option<&'a str> {
+    registers
+        .get(&causal::key(&format!("history:{id}"), "resume"))?
+        .values
+        .iter()
+        .filter_map(|candidate| {
+            let Cell::Value(value) = &candidate.cell else {
+                return None;
+            };
+            let raw = value.as_str()?;
+            Some((super::model::parse_track_position(raw)?.0, raw))
+        })
+        .max()
+        .map(|(_, value)| value)
+}
+
+pub(super) fn hidden_history_resume<'a>(
+    registers: &'a BTreeMap<String, Register>,
+    id: &str,
+) -> Option<&'a str> {
+    let resume = registers.get(&causal::key(&format!("history:{id}"), "resume"))?;
+    if resume
+        .values
+        .iter()
+        .any(|candidate| candidate.cell == Cell::Missing)
+    {
+        return None;
+    }
+    history_resume(registers, id)
+}
+
+fn history_cutoffs(doc: &Document) -> Vec<(String, String)> {
+    doc.registers
+        .iter()
+        .filter_map(|(key, marker)| {
+            let (entity, field) = serde_json::from_str::<(String, String)>(key).ok()?;
+            let id = entity.strip_prefix("historyDelete:history:")?;
+            if field != "cutoff" {
+                return None;
+            }
+            let history = format!("history:{id}");
+            let presence = doc.registers.get(&causal::key(&history, "__present"))?;
+            if has_new_causal_resume(doc, &history, id, presence) {
+                return None;
+            }
+            let cutoff = marker
+                .values
+                .iter()
+                .filter(|candidate| presence.seen.contains(&candidate.dot))
+                .filter_map(|candidate| history_time(&candidate.cell))
+                .max()?;
+            Some((id.to_owned(), cutoff.to_owned()))
+        })
+        .collect()
+}
+
+fn has_new_causal_resume(doc: &Document, history: &str, id: &str, presence: &Register) -> bool {
+    if presence
+        .values
+        .iter()
+        .any(|candidate| candidate.cell == Cell::Value(false.into()))
+    {
+        return false;
+    }
+    let Some(played_at) = doc.registers.get(&causal::key(history, "playedAt")) else {
+        return false;
+    };
+    let Some(resume) = history_resume(&doc.registers, id) else {
+        return false;
+    };
+    doc.registers[&causal::key(history, "resume")]
+        .values
+        .iter()
+        .any(|candidate| {
+            matches!(&candidate.cell, Cell::Value(value) if value.as_str() == Some(resume))
+                && played_at.values.iter().any(|play| {
+                    history_time(&play.cell).is_some()
+                        && play.dot.actor == candidate.dot.actor
+                        && play.dot.seq <= candidate.dot.seq
+                        && presence.values.iter().any(|addition| {
+                            addition.cell == Cell::Value(true.into())
+                                && addition.dot.actor == play.dot.actor
+                                && addition.dot.seq <= play.dot.seq
+                        })
+                })
+        })
 }
 /// When a lyric selection and overrides change together, publish them under
 /// one dot. This reuses existing v2 fields and keeps independently changed
@@ -239,6 +391,29 @@ pub fn complete_lyric_selection(delta: &mut Facts, after: &Facts) -> Result<(), 
 }
 pub fn rows(doc: &Document) -> Result<BTreeMap<String, BTreeMap<String, Value>>, String> {
     let (mut rows, _) = doc.materialize()?;
+    if doc.scope.domain == Domain::Progress {
+        for (key, presence) in &doc.registers {
+            let (entity, field): (String, String) = serde_json::from_str(key).map_err(err)?;
+            if field == "__present"
+                && let Some(id) = entity.strip_prefix("history:")
+                && !rows.contains_key(&entity)
+                && presence
+                    .values
+                    .iter()
+                    .any(|candidate| candidate.cell == Cell::Value(false.into()))
+                && let Some(played_at) = replay_after_delete(&doc.registers, &entity, presence)
+            {
+                // Only a new play can reopen an explicitly deleted history entry.
+                rows.insert(
+                    entity.clone(),
+                    BTreeMap::from([
+                        ("trackId".into(), id.into()),
+                        ("playedAt".into(), played_at.into()),
+                    ]),
+                );
+            }
+        }
+    }
     for (key, reg) in &doc.registers {
         let (entity, field): (String, String) = serde_json::from_str(key).map_err(err)?;
         if matches!(field.as_str(), "__present" | "__record") || !rows.contains_key(&entity) {
@@ -302,53 +477,53 @@ pub fn rows(doc: &Document) -> Result<BTreeMap<String, BTreeMap<String, Value>>,
     {
         let provider = doc.registers.get(&causal::key(entity, "provider"));
         let id = doc.registers.get(&causal::key(entity, "providerLyricId"));
-        if let (Some(provider), Some(id)) = (provider, id) {
-            if let Some((p, i)) = id.values.iter().find_map(|i| {
+        if let (Some(provider), Some(id)) = (provider, id)
+            && let Some((p, i)) = id.values.iter().find_map(|i| {
                 provider
                     .values
                     .iter()
                     .find(|p| p.dot == i.dot)
                     .map(|p| (p, i))
-            }) {
-                for (field, cell) in [("provider", &p.cell), ("providerLyricId", &i.cell)] {
-                    match cell {
-                        Cell::Value(value) => {
-                            fields.insert(field.into(), value.clone());
-                        }
-                        Cell::Missing => {
-                            fields.remove(field);
-                        }
+            })
+        {
+            for (field, cell) in [("provider", &p.cell), ("providerLyricId", &i.cell)] {
+                match cell {
+                    Cell::Value(value) => {
+                        fields.insert(field.into(), value.clone());
+                    }
+                    Cell::Missing => {
+                        fields.remove(field);
                     }
                 }
-                let track = format!("track:{}", entity.strip_prefix("lyric:").unwrap());
-                // Paired changes share their dot. An independent edit of a
-                // field remains authoritative and must not affect the other fields.
-                let dot_is_selection = |dot: &causal::Dot| {
-                    id.values.iter().any(|v| &v.dot == dot)
-                        && provider.values.iter().any(|v| &v.dot == dot)
-                };
-                let select = |entity: &str, field: &str| {
-                    let reg = doc.registers.get(&causal::key(entity, field))?;
-                    if !reg.values.iter().all(|v| dot_is_selection(&v.dot)) {
-                        return None;
-                    }
-                    reg.values
-                        .iter()
-                        .find(|v| v.dot == i.dot)
-                        .map(|v| v.cell.clone())
-                };
-                for field in ["manual", "biasMs"] {
-                    if let Some(cell) = select(entity, field) {
-                        apply_cell(fields, field, cell);
-                    }
+            }
+            let track = format!("track:{}", entity.strip_prefix("lyric:").unwrap());
+            // Paired changes share their dot. An independent edit of a
+            // field remains authoritative and must not affect the other fields.
+            let dot_is_selection = |dot: &causal::Dot| {
+                id.values.iter().any(|v| &v.dot == dot)
+                    && provider.values.iter().any(|v| &v.dot == dot)
+            };
+            let select = |entity: &str, field: &str| {
+                let reg = doc.registers.get(&causal::key(entity, field))?;
+                if !reg.values.iter().all(|v| dot_is_selection(&v.dot)) {
+                    return None;
                 }
-                let cells = MATCH_METADATA
-                    .into_iter()
-                    .filter_map(|f| select(&track, f).map(|c| (f, c)))
-                    .collect::<Vec<_>>();
-                if !cells.is_empty() {
-                    matched.push((track, cells));
+                reg.values
+                    .iter()
+                    .find(|v| v.dot == i.dot)
+                    .map(|v| v.cell.clone())
+            };
+            for field in ["manual", "biasMs"] {
+                if let Some(cell) = select(entity, field) {
+                    apply_cell(fields, field, cell);
                 }
+            }
+            let cells = MATCH_METADATA
+                .into_iter()
+                .filter_map(|f| select(&track, f).map(|c| (f, c)))
+                .collect::<Vec<_>>();
+            if !cells.is_empty() {
+                matched.push((track, cells));
             }
         }
     }
@@ -419,6 +594,17 @@ pub fn apply(
 ) -> Result<View, String> {
     let (snapshot, inferred) = materialize_snapshot(library, progress, history)?;
     storage::apply_with_inferred_tracks(c, &snapshot, history, &inferred)?;
+    if history {
+        let retained: Vec<_> = hidden_history_tracks(&progress.registers)
+            .into_iter()
+            .filter_map(|id| {
+                hidden_history_resume(&progress.registers, &id)
+                    .map(|resume| (id, resume.to_owned()))
+            })
+            .collect();
+        storage::apply_retained_track_checkpoints(c, &retained)?;
+        storage::clear_track_checkpoints_before(c, &history_cutoffs(progress))?;
+    }
     for (entity, row) in rows(library)? {
         if !snapshot.records.contains_key(&entity) {
             continue;

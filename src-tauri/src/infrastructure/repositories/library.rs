@@ -1,3 +1,4 @@
+use super::track_cleanup::{LOCAL_TRACK_REFERENCE, SAVED_TRACK_REFERENCE};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +51,13 @@ pub struct MetadataPatch {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackCheckpoint {
+    pub seconds: f64,
+    pub observed_at: i64,
 }
 
 pub struct LibraryRepository;
@@ -119,28 +127,49 @@ impl LibraryRepository {
         connection: &mut Connection,
         track: &TrackInput,
     ) -> rusqlite::Result<TrackRecord> {
-        let record = Self::upsert(connection, track)?;
-        connection.execute(
+        let tx = connection.transaction()?;
+        Self::upsert_source(&tx, track)?;
+        tx.execute(
             "INSERT INTO play_history (track_id,played_at) VALUES (?1,strftime('%Y-%m-%d %H:%M:%f','now'))",
             params![track.id],
         )?;
-        connection.execute(
-            "DELETE FROM play_history WHERE id NOT IN (SELECT id FROM play_history ORDER BY played_at DESC, id DESC LIMIT 1000)",
-            [],
-        )?;
-        connection.execute("DELETE FROM playback_positions WHERE track_id NOT IN (SELECT track_id FROM play_history GROUP BY track_id ORDER BY MAX(played_at) DESC, MAX(id) DESC LIMIT 200)", [])?;
-        Ok(record)
+        let candidates = super::track_cleanup::trim_recent(&tx)?;
+        super::track_cleanup::collect_unreferenced(&tx, &candidates)?;
+        tx.commit()?;
+        Self::get(connection, &track.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    /// Drop play-history rows. The caller owns the transaction and collects unreferenced edits
+    /// after recording any sync deletion.
+    pub fn remove_history(connection: &Connection, ids: &[String]) -> rusqlite::Result<usize> {
+        let mut delete = connection.prepare("DELETE FROM play_history WHERE track_id=?1")?;
+        let mut removed = 0;
+        for id in ids {
+            removed += delete.execute([id])?;
+        }
+        Ok(removed)
     }
 
     pub fn playback_position(connection: &Connection, id: &str) -> rusqlite::Result<f64> {
-        Ok(connection
+        Ok(Self::playback_checkpoint(connection, id)?.map_or(0.0, |checkpoint| checkpoint.seconds))
+    }
+
+    pub fn playback_checkpoint(
+        connection: &Connection,
+        id: &str,
+    ) -> rusqlite::Result<Option<PlaybackCheckpoint>> {
+        connection
             .query_row(
-                "SELECT seconds FROM playback_positions WHERE track_id=?1",
+                "SELECT seconds,observed_at FROM playback_positions WHERE track_id=?1",
                 [id],
-                |r| r.get(0),
+                |row| {
+                    Ok(PlaybackCheckpoint {
+                        seconds: row.get(0)?,
+                        observed_at: row.get(1)?,
+                    })
+                },
             )
-            .optional()?
-            .unwrap_or(0.0))
+            .optional()
     }
 
     pub fn save_playback_position(
@@ -152,13 +181,18 @@ impl LibraryRepository {
         if !seconds.is_finite() || seconds < 0.0 || observed_at <= 0 {
             return Ok(());
         }
-        connection.execute(
-            "INSERT INTO playback_positions(track_id,seconds,observed_at)
-             SELECT ?1,?2,?3 WHERE ?1 IN (SELECT track_id FROM play_history GROUP BY track_id ORDER BY MAX(played_at) DESC, MAX(id) DESC LIMIT 200)
-             ON CONFLICT(track_id) DO UPDATE SET seconds=excluded.seconds, observed_at=excluded.observed_at
-             WHERE excluded.observed_at >= playback_positions.observed_at",
-            params![id, seconds, observed_at],
-        )?;
+        // An ongoing playback can still update a retained song after its recent
+        // row is deleted. This write does not create a new play-history row.
+        connection
+            .prepare_cached(&format!(
+                "INSERT INTO playback_positions(track_id,seconds,observed_at)
+                 SELECT ?1,?2,?3 WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.id=?1 AND (
+                   t.id IN (SELECT track_id FROM play_history GROUP BY track_id ORDER BY MAX(played_at) DESC,MAX(id) DESC LIMIT 200)
+                   OR {SAVED_TRACK_REFERENCE} OR {LOCAL_TRACK_REFERENCE}))
+                 ON CONFLICT(track_id) DO UPDATE SET seconds=excluded.seconds, observed_at=excluded.observed_at
+                 WHERE excluded.observed_at >= playback_positions.observed_at"
+            ))?
+            .execute(params![id, seconds, observed_at])?;
         Ok(())
     }
 
@@ -245,7 +279,21 @@ impl LibraryRepository {
                 params![id],
             )?;
         } else {
-            connection.execute("DELETE FROM favorites WHERE track_id=?1", params![id])?;
+            connection.execute_batch("SAVEPOINT favorite_remove")?;
+            let result = (|| {
+                if connection.execute("DELETE FROM favorites WHERE track_id=?1", [id])? > 0 {
+                    super::track_cleanup::collect_unreferenced(connection, &[id.to_owned()])?;
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => connection.execute_batch("RELEASE favorite_remove")?,
+                Err(error) => {
+                    let _ = connection
+                        .execute_batch("ROLLBACK TO favorite_remove; RELEASE favorite_remove");
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -255,13 +303,44 @@ impl LibraryRepository {
         id: &str,
         patch: &MetadataPatch,
     ) -> rusqlite::Result<TrackRecord> {
+        Self::save_metadata_overrides(
+            connection,
+            id,
+            [
+                Some(&patch.title),
+                patch.artist.as_deref(),
+                patch.album.as_deref(),
+                patch.cover_url.as_deref(),
+            ],
+        )?;
+        Self::get(connection, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    pub(crate) fn metadata_overrides(
+        connection: &Connection,
+        id: &str,
+    ) -> rusqlite::Result<Option<[Option<String>; 4]>> {
+        connection
+            .query_row(
+                "SELECT title,artist,album,cover_url FROM metadata_overrides WHERE track_id=?1",
+                [id],
+                |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+            )
+            .optional()
+    }
+
+    pub(crate) fn save_metadata_overrides(
+        connection: &Connection,
+        id: &str,
+        values: [Option<&str>; 4],
+    ) -> rusqlite::Result<()> {
         connection.execute(
             "INSERT INTO metadata_overrides (track_id, title, artist, album, cover_url) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(track_id) DO UPDATE SET title=excluded.title, artist=excluded.artist, album=excluded.album,
                cover_url=excluded.cover_url, updated_at=CURRENT_TIMESTAMP",
-            params![id, patch.title.trim(), patch.artist.as_deref().map(str::trim), patch.album.as_deref().map(str::trim), patch.cover_url.as_deref().map(str::trim)],
+            params![id, values[0].map(str::trim), values[1].map(str::trim), values[2].map(str::trim), values[3].map(str::trim)],
         )?;
-        Self::get(connection, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+        Ok(())
     }
 
     pub(crate) fn select_sql() -> &'static str {
@@ -307,12 +386,12 @@ impl LibraryRepository {
                 }
             }),
         };
-        if let Some(context) = &mut record.source_title_context {
-            if context.discard_legacy_catalog() {
-                record.source_display_title = context.title();
-                if !record.title_overridden {
-                    record.title.clone_from(&record.source_display_title);
-                }
+        if let Some(context) = &mut record.source_title_context
+            && context.discard_legacy_catalog()
+        {
+            record.source_display_title = context.title();
+            if !record.title_overridden {
+                record.title.clone_from(&record.source_display_title);
             }
         }
         Ok(record)
@@ -503,6 +582,39 @@ mod tests {
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].id, first.id);
         assert_eq!(recent[1].id, second.id);
+    }
+
+    #[test]
+    fn removing_history_keeps_resume_positions_and_other_records() {
+        let mut connection = database();
+        let removed = track(10);
+        let kept = track(11);
+        for _ in 0..2 {
+            LibraryRepository::record_play(&mut connection, &removed).unwrap();
+        }
+        LibraryRepository::record_play(&mut connection, &kept).unwrap();
+        LibraryRepository::save_playback_position(&connection, &removed.id, 42.0, 10).unwrap();
+        LibraryRepository::save_playback_position(&connection, &kept.id, 12.0, 10).unwrap();
+        assert_eq!(
+            LibraryRepository::remove_history(&connection, std::slice::from_ref(&removed.id))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            LibraryRepository::remove_history(&connection, &["bilibili:missing".into()]).unwrap(),
+            0
+        );
+        let recent = LibraryRepository::recent(&connection, 10).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, kept.id);
+        assert_eq!(
+            LibraryRepository::playback_position(&connection, &removed.id).unwrap(),
+            42.0
+        );
+        assert_eq!(
+            LibraryRepository::playback_position(&connection, &kept.id).unwrap(),
+            12.0
+        );
     }
 
     #[test]

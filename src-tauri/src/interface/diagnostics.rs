@@ -13,7 +13,7 @@ pub struct DiagnosticEnvironment {
     api_level: Option<u32>,
     device_model: Option<String>,
     architecture: Option<String>,
-    webview_version: Option<String>,
+    pub(super) webview_version: Option<String>,
     webview_package: Option<String>,
 }
 
@@ -97,7 +97,7 @@ async fn windows_webview_version(webview: Webview) -> Option<String> {
             let mut version = PWSTR::null();
             // The active WebView2 environment allocates this string with the COM allocator.
             let result = unsafe {
-                let result = view.environment().BrowserVersionString(&mut version);
+                let result = view.environment().BrowserVersionString(&raw mut version);
                 let value = if result.is_ok() && !version.is_null() {
                     version.to_string().ok()
                 } else {
@@ -190,7 +190,7 @@ pub fn diagnostics_record(
             }
             return Ok(());
         }
-        Area::Startup | Area::Sync | Area::Download => return Err("诊断事件无效"),
+        Area::Startup | Area::Sync | Area::Download | Area::Plugin => return Err("诊断事件无效"),
         _ => Some(checked_profile(
             &database,
             expected_account_session.as_deref().unwrap_or_default(),
@@ -235,9 +235,9 @@ pub fn diagnostics_ready<R: tauri::Runtime>(
     _app: tauri::AppHandle<R>,
     diagnostics: State<'_, Diagnostics>,
 ) {
-    if !diagnostics.webview_ready() {
-        return;
-    }
+    // 首次 ready 上报由 webview_ready() 内部记录；此处的返回值不参与后续分支，
+    // 以便上游 0.5.1 的移动端尾块在任何一次上报时都执行。
+    if !diagnostics.webview_ready() {}
     #[cfg(target_os = "android")]
     {
         let diagnostics = diagnostics.inner().clone();

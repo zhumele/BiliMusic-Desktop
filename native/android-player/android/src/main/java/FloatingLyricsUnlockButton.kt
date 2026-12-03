@@ -6,30 +6,39 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.StateListDrawable
 import android.view.MotionEvent
-import android.widget.ImageButton
+import androidx.appcompat.widget.AppCompatImageButton
 
 // Keep the 44dp target even when the button has no idle background.
 internal class FloatingLyricsUnlockButton(
     context: Context,
     private val onRevealedChanged: (FloatingLyricsUnlockButton, Boolean) -> Unit,
-    onUnlock: () -> Unit
-) : ImageButton(context) {
+    onUnlock: () -> Unit,
+) : AppCompatImageButton(context) {
     private var revealed = true
     private val hideWhenIdle = Runnable { setRevealed(false) }
 
     init {
-        val density=resources.displayMetrics.density
-        val padding=(13*density).toInt()
-        setPadding(padding,padding,padding,padding)
+        val density = resources.displayMetrics.density
+        val padding = (13 * density).toInt()
+        setPadding(padding, padding, padding, padding)
         setImageDrawable(FloatingControlIcon(FloatingControlIcon.Kind.UNLOCK))
-        imageAlpha=230
-        fun circle(color: Int)=InsetDrawable(GradientDrawable().apply{shape=GradientDrawable.OVAL;setColor(color)},(8*density).toInt())
-        background=StateListDrawable().apply{
-            addState(intArrayOf(android.R.attr.state_pressed),circle(0x66516A80))
-            addState(intArrayOf(),circle(Color.TRANSPARENT))
-        }
-        contentDescription="解锁悬浮歌词"
-        setOnClickListener{onUnlock()}
+        imageAlpha = 230
+
+        fun circle(color: Int) =
+            InsetDrawable(
+                GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(color)
+                },
+                (8 * density).toInt(),
+            )
+        background =
+            StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), circle(0x66516A80))
+                addState(intArrayOf(), circle(Color.TRANSPARENT))
+            }
+        contentDescription = "解锁悬浮歌词"
+        setOnClickListener { onUnlock() }
     }
 
     override fun onAttachedToWindow() {
@@ -49,8 +58,14 @@ internal class FloatingLyricsUnlockButton(
                 stayVisibleBriefly()
                 return true
             }
-            MotionEvent.ACTION_DOWN -> removeCallbacks(hideWhenIdle)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> stayVisibleBriefly()
+
+            MotionEvent.ACTION_DOWN -> {
+                removeCallbacks(hideWhenIdle)
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                stayVisibleBriefly()
+            }
         }
         return super.dispatchTouchEvent(event)
     }

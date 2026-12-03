@@ -1,6 +1,6 @@
-import type { LyricLine } from '../../domain/lyrics'
+import type {LyricLine} from '../../domain/lyrics'
 
-export type SpringState = { value: number; velocity: number }
+export type SpringState = {value: number; velocity: number}
 
 export type LyricVisual = {
   distance: number
@@ -27,8 +27,8 @@ export function stepSpring(state: SpringState, target: number, dtSec: number, sp
   const decay = Math.exp(-speed * dtSec)
   const value = target + (displacement + drift * dtSec) * decay
   const velocity = (state.velocity - speed * drift * dtSec) * decay
-  if (Math.abs(target - value) < 0.15 && Math.abs(velocity) < 0.8) return { value: target, velocity: 0 }
-  return { value, velocity }
+  if (Math.abs(target - value) < 0.15 && Math.abs(velocity) < 0.8) return {value: target, velocity: 0}
+  return {value, velocity}
 }
 
 /**
@@ -40,12 +40,7 @@ export function lyricAnchorRatio(compact: boolean): number {
   return compact ? 0.42 : 0.34
 }
 
-export function lyricScrollTarget(
-  lineTop: number,
-  lineHeight: number,
-  viewportHeight: number,
-  anchorRatio: number,
-): number {
+export function lyricScrollTarget(lineTop: number, lineHeight: number, viewportHeight: number, anchorRatio: number): number {
   const anchorY = viewportHeight * anchorRatio
   return Math.max(0, lineTop + lineHeight / 2 - anchorY)
 }
@@ -53,9 +48,8 @@ export function lyricScrollTarget(
 /** Short lines use a tighter cascade so the next handoff can start on time. */
 export function staggerDelayMs(index: number, activeIndex: number, intervalMs: number): number {
   if (activeIndex < 0) return 0
-  const perRow = index > activeIndex ? 28 : 20
   const cadence = Math.min(1, Math.max(0, intervalMs / 650))
-  return Math.min(112, Math.abs(index - activeIndex) * perRow) * cadence
+  return Math.min(66, Math.max(0, index - activeIndex) * 16) * cadence
 }
 
 /**
@@ -63,12 +57,12 @@ export function staggerDelayMs(index: number, activeIndex: number, intervalMs: n
  * When the user hovers/browses or aligns timing (`clearFocus`), blur clears immediately.
  */
 export function lyricLineVisual(index: number, activeIndex: number, clearFocus: boolean): LyricVisual {
-  if (activeIndex < 0) return { distance: 0, blurPx: 0, opacity: 0.88 }
+  if (activeIndex < 0) return {distance: 0, blurPx: 0, opacity: 0.88}
   const distance = index - activeIndex
   const abs = Math.abs(distance)
-  if (abs === 0) return { distance: 0, blurPx: 0, opacity: 1 }
+  if (abs === 0) return {distance: 0, blurPx: 0, opacity: 1}
   if (clearFocus) {
-    return { distance, blurPx: 0, opacity: abs === 1 ? 0.82 : 0.68 }
+    return {distance, blurPx: 0, opacity: abs === 1 ? 0.82 : 0.68}
   }
   const blurTable = [0, 0.75, 1.65, 2.55, 3.45]
   const opacityTable = [1, 0.54, 0.37, 0.25, 0.17]
@@ -79,22 +73,23 @@ export function lyricLineVisual(index: number, activeIndex: number, clearFocus: 
   return {
     distance,
     blurPx,
-    opacity: Number((opacityTable[idx] * pastDamp).toFixed(3)),
+    opacity: Number((opacityTable[idx] * pastDamp).toFixed(3))
   }
 }
 
 /**
  * Subtle vertical float (px, negative = upward) and soft glow intensity for word-by-word lyrics.
  */
-export function wordMotion(progress01: number, durationMs: number): { liftPx: number; glow: number } {
-  const p = Math.max(0, Math.min(1, progress01))
-  if (p <= 0 || p >= 1) return { liftPx: 0, glow: 0 }
-  // Smooth arch peaking around mid-word, with slightly stronger presence on sustained vocals.
-  const arch = Math.sin(p * Math.PI)
-  const sustain = durationMs >= 750 ? 1.25 : 1
-  const liftPx = -Number((arch * 2.1 * sustain).toFixed(2))
-  const glow = Number((arch * (durationMs >= 750 ? 1 : 0.72)).toFixed(3))
-  return { liftPx, glow }
+export function wordMotion(elapsedMs: number, durationMs: number): {liftPx: number; glow: number} {
+  if (elapsedMs <= 0) return {liftPx: 0, glow: 0}
+  const liftProgress = Math.min(1, elapsedMs / Math.max(650, durationMs))
+  const glowProgress = Math.min(1, elapsedMs / Math.max(1, durationMs))
+  const sustain = Math.max(0, Math.min(1, (durationMs - 350) / 900))
+  // Ease in from rest at the word onset, then settle and hold until the line changes.
+  const easedLift = liftProgress * liftProgress * (3 - 2 * liftProgress)
+  const liftPx = Number((-easedLift * (0.85 + 0.3 * sustain)).toFixed(2)) || 0
+  const glow = Number((Math.sin(glowProgress * Math.PI) * (0.26 + 0.28 * sustain)).toFixed(3))
+  return {liftPx, glow}
 }
 
 const INTRO_MIN_MS = 3000
@@ -144,16 +139,12 @@ function buildInterlude(beforeIndex: number, startMs: number, endMs: number, tim
   const span = Math.max(1, endMs - startMs)
   const progress = Math.max(0, Math.min(1, (timeMs - startMs) / span))
   const clamp = (v: number) => Math.max(0, Math.min(1, v))
-  const dots: [number, number, number] = [
-    clamp(progress * 3),
-    clamp(progress * 3 - 1),
-    clamp(progress * 3 - 2),
-  ]
+  const dots: [number, number, number] = [clamp(progress * 3), clamp(progress * 3 - 1), clamp(progress * 3 - 2)]
   const exiting = endMs - timeMs <= INTERLUDE_EXIT_MS
-  return { beforeIndex, progress, dots, exiting }
+  return {beforeIndex, progress, dots, exiting}
 }
 
-type ScrollPath = { from: SpringState; to: number; start: number; speed: number }
+type ScrollPath = {from: SpringState; to: number; start: number; speed: number}
 
 const samplePath = (path: ScrollPath, now: number) => stepSpring(path.from, path.to, (now - path.start) / 1000, path.speed)
 
@@ -173,20 +164,24 @@ function currentPath(line: LineMotion, now: number) {
 }
 
 /**
- * The scroller and staggered rows each follow a continuous position curve.
- * Row transforms only make up the difference against the native scroll position.
+ * Keep fractional positions in transforms while following the song, and commit
+ * to native scrolling when a transition ends or the user takes over.
  */
 export function createLyricSpringController() {
   let frame = 0
   let container: HTMLDivElement | null = null
+  let content: HTMLDivElement | null = null
   let scrollPath: ScrollPath | null = null
-  let releaseTop = 0
+  let drawnTop = 0
   const rows = new Map<HTMLParagraphElement, LineMotion>()
 
   const stop = () => {
     if (frame) cancelAnimationFrame(frame)
     frame = 0
+    content?.style.removeProperty('transform')
+    if (container && scrollPath) container.scrollTop = drawnTop
     scrollPath = null
+    content = null
     container = null
     for (const element of rows.keys()) element.style.removeProperty('--lyric-wave-y')
     rows.clear()
@@ -194,67 +189,69 @@ export function createLyricSpringController() {
 
   const tick = (now: number) => {
     frame = 0
-    if (!container) return
-    let top = releaseTop
+    if (!container || !content) return
+    let referenceTop = 0
+    let movingRows = false
     if (scrollPath) {
       const scroll = samplePath(scrollPath, now)
-      container.scrollTop = scroll.value
-      top = container.scrollTop
-      if (scroll.velocity !== 0 || scroll.value !== scrollPath.to) frame = requestAnimationFrame(tick)
+      drawnTop = scroll.value
+      content.style.transform = `translate3d(0, ${container.scrollTop - drawnTop}px, 0)`
+      referenceTop = drawnTop
     }
     for (const [element, row] of rows) {
       const path = currentPath(row, now)
       const position = samplePath(path, now)
-      const offset = top - position.value
-      if (row.next || position.velocity !== 0 || (scrollPath && path.to !== scrollPath.to) || frame) {
-        row.offset = offset
-        element.style.setProperty('--lyric-wave-y', `${offset.toFixed(2)}px`)
+      const moving = Boolean(row.next || position.velocity !== 0 || position.value !== path.to)
+      movingRows ||= moving
+      if (moving || scrollPath) {
+        row.offset = referenceTop - position.value
+        element.style.setProperty('--lyric-wave-y', `${row.offset.toFixed(2)}px`)
       } else {
         element.style.removeProperty('--lyric-wave-y')
         rows.delete(element)
       }
     }
-    if (!frame && rows.size) frame = requestAnimationFrame(tick)
-    if (!frame) scrollPath = null
+    if (scrollPath && drawnTop === scrollPath.to && !movingRows) {
+      stop()
+      return
+    }
+    if (scrollPath || rows.size) frame = requestAnimationFrame(tick)
   }
 
-  const animate = (
-    scroll: HTMLDivElement,
-    targetTop: number,
-    lines: readonly (HTMLParagraphElement | null)[],
-    activeIndex: number,
-    previousIndex: number,
-    instant: boolean,
-    intervalMs = Infinity,
-  ) => {
+  const animate = (scroll: HTMLDivElement, layer: HTMLDivElement, targetTop: number, lines: readonly (HTMLParagraphElement | null)[], activeIndex: number, previousIndex: number, instant: boolean, intervalMs = Infinity, reducedMotion = false) => {
     const target = Math.max(0, Math.min(scroll.scrollHeight - scroll.clientHeight, targetTop))
-    if (instant || (previousIndex >= 0 && Math.abs(activeIndex - previousIndex) > 4)) {
+    if (instant || (previousIndex >= 0 && (activeIndex < previousIndex || activeIndex - previousIndex > 4))) {
       stop()
       scroll.scrollTop = target
       return
     }
-    if (container !== scroll) stop()
+    if (container !== scroll || content !== layer) stop()
     container = scroll
+    content = layer
     const oldScroll = scrollPath
     if (oldScroll?.to === target) return
     const now = performance.now()
-    const from = oldScroll ? samplePath(oldScroll, now) : { value: scroll.scrollTop, velocity: 0 }
+    const from = oldScroll ? samplePath(oldScroll, now) : {value: scroll.scrollTop, velocity: 0}
     if (!oldScroll && !rows.size && Math.abs(from.value - target) < 1) return
-    const speed = 15 + 10 * (1 - Math.min(1, Math.max(0, (intervalMs - 200) / 600)))
-    const nextPath = { from, to: target, start: now, speed }
-    const previousPath = oldScroll ?? { ...nextPath, to: from.value }
+    const speed = 14 + 8 * (1 - Math.min(1, Math.max(0, (intervalMs - 200) / 600)))
+    const nextPath = {from, to: target, start: now, speed}
+    const previousPath = oldScroll ?? {...nextPath, to: from.value}
 
-    const consecutive = previousIndex >= 0 && activeIndex === previousIndex + 1 && Math.abs(target - from.value) < scroll.clientHeight * 0.85
+    // Reduced motion keeps the viewport spring (the view must follow the song)
+    // and only drops the decorative per-line cascade. Windows' "best
+    // performance" setting reports `reduce`, so treating it as a reset would
+    // snap every handoff — the regression reported in feedback 8f2fba6a.
+    const consecutive = !reducedMotion && previousIndex >= 0 && activeIndex === previousIndex + 1 && Math.abs(target - from.value) < scroll.clientHeight * 0.85
     if (consecutive) {
       // Keep the cascade near the visible lyric rows.
-      for (let index = Math.max(0, activeIndex - 8); index <= Math.min(lines.length - 1, activeIndex + 10); index++) {
+      for (let index = activeIndex + 1; index <= Math.min(lines.length - 1, activeIndex + 10); index++) {
         const element = lines[index]
-        if (element && !rows.has(element) && index !== activeIndex) rows.set(element, { index, path: previousPath, offset: 0 })
+        if (element && !rows.has(element)) rows.set(element, {index, path: previousPath, offset: 0})
       }
     }
     for (const [element, row] of rows) {
       const path = currentPath(row, now)
-      const { index } = row
+      const {index} = row
       if (lines[index] !== element || index < activeIndex - 8 || index > activeIndex + 10) {
         element.style.removeProperty('--lyric-wave-y')
         rows.delete(element)
@@ -262,22 +259,25 @@ export function createLyricSpringController() {
       }
       // An already delayed row keeps its earlier deadline across rapid consecutive lyrics.
       const start = consecutive ? Math.min(row.next?.start ?? Infinity, now + staggerDelayMs(index, activeIndex, intervalMs)) : now
-      row.next = { ...nextPath, from: samplePath(path, start), start }
+      row.next = {...nextPath, from: samplePath(path, start), start}
     }
+    if (!oldScroll) drawnTop = from.value
     scrollPath = nextPath
     if (!frame) frame = requestAnimationFrame(tick)
   }
 
   const releaseForUserScroll = () => {
-    if (!container || !scrollPath) return
-    releaseTop = container.scrollTop
+    if (!container || !content || !scrollPath) return
+    content.style.removeProperty('transform')
+    container.scrollTop = drawnTop
+    const rounding = container.scrollTop - drawnTop
     const now = performance.now()
     scrollPath = null
     for (const row of rows.values()) {
-      row.path = { from: { value: releaseTop - row.offset, velocity: 0 }, to: releaseTop, start: now, speed: 24 }
+      row.path = {from: {value: -row.offset - rounding, velocity: 0}, to: 0, start: now, speed: 24}
       row.next = undefined
     }
   }
 
-  return { animate, releaseForUserScroll, stop }
+  return {animate, releaseForUserScroll, stop}
 }

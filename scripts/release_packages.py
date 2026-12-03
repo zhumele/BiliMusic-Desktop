@@ -10,8 +10,14 @@ import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
+from release_changelog import PLATFORMS, validate_note_history
 
 ANDROID_CERTIFICATE = 'fda2fb923f07c11e93f36f1bba1d1fc6036d67b382b1a64e5f22da51ec756bc2'
+ANDROID_LARGE_IDS = ('android-large', 'android-large-armv7')
+ANDROID_LARGE_UNIVERSAL_LABEL = 'ARM64 / ARMv7'
+RETIRED_PLATFORM_IDS = frozenset({'linux-arm64-appimage', 'linux-arm64-deb'})
+ACTIVE_PLATFORM_IDS = PLATFORMS.keys() - RETIRED_PLATFORM_IDS
+ANDROID_ELF = {'arm64-v8a': (2, 183), 'armeabi-v7a': (1, 40)}
 
 
 def require(value, message):
@@ -97,6 +103,21 @@ def apk_manifest(raw):
     return result
 
 
+def stable_version(version):
+    require(isinstance(version, str) and re.fullmatch(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', version),
+            'Only stable release versions are supported')
+    return tuple(map(int, version.split('.')))
+
+
+def validate_ios_acl(path, package):
+    report = json.loads(path.read_text())
+    require(all(report.get(key) == package[key] for key in ('source', 'version', 'build', 'sha256')),
+            'iOS bridge ACL report does not match the IPA')
+    commands = report.get('commands', [])
+    require(isinstance(commands, list) and {'play', 'control', 'snapshot', 'queue', 'register_listener', 'remove_listener'} <= set(commands)
+            and 'secret' not in commands and report.get('mainCapability') is True, 'Invalid iOS bridge ACL report')
+
+
 def package_id(package):
     platform = package['platform']
     arch = package.get('architecture') or ('arm64' if platform == 'macOS' else 'x64')
@@ -114,7 +135,7 @@ def package_id(package):
 def package_ids(package):
     primary = package_id(package)
     if primary == 'android-large' and package.get('architecture') == 'universal':
-        return (primary, 'android-large-armv7')
+        return ANDROID_LARGE_IDS
     return (primary,)
 
 
@@ -152,11 +173,17 @@ def verify_android_bridge(dex):
         require(('Lapp/bilimusic/player/' + name + ';').encode() in dex, 'Android bridge removed: ' + name)
 
 
+def android_abis(architecture):
+    return {'arm64': ('arm64-v8a',), 'armv7': ('armeabi-v7a',), 'universal': tuple(ANDROID_ELF)}[architecture]
+
+
+def verify_android_size(size, architecture):
+    limit = 60 if architecture == 'universal' else 40
+    require(0 < size < limit * 1024 * 1024, f'Android installer must be smaller than {limit} MiB')
+
+
 def verify_android_libraries(archive, architecture):
-    arm64 = ('arm64-v8a', 2, 183)
-    armv7 = ('armeabi-v7a', 1, 40)
-    architectures = {'arm64': (arm64,), 'armv7': (armv7,), 'universal': (arm64, armv7)}
-    expected = {abi: (elf_class, machine) for abi, elf_class, machine in architectures[architecture]}
+    expected = {abi: ANDROID_ELF[abi] for abi in android_abis(architecture)}
     libraries = [x for x in archive.infolist() if x.filename.endswith('.so')]
     require(all(f'lib/{abi}/libbilimusic_lib.so' in archive.namelist() for abi in expected), 'Android application library missing')
     for library in libraries:
@@ -196,6 +223,8 @@ def verify_native(path, platform, version, certificate, architecture='arm64', bu
             if build:
                 require(info['CFBundleVersion'] == apple_build(version, build), 'Unexpected iOS build number')
             require('iPhoneOS' in info['CFBundleSupportedPlatforms'] and 'audio' in info['UIBackgroundModes'], 'Expected real-device app with background audio')
+            require(not any(n == prefix + 'embedded.mobileprovision' or n.startswith(prefix + '_CodeSignature/')
+                            for n in archive.namelist()), 'IPA must be prepared for self-signing')
             require(not any(n.endswith('/libapp.a') for n in archive.namelist()), 'Unlinked Rust archive included in IPA')
             raw = archive.read(prefix + info['CFBundleExecutable'])
             require(struct.unpack_from('<II', raw) == (0xfeedfacf, 0x100000c), 'Expected ARM64 Mach-O')
@@ -207,6 +236,7 @@ def verify_native(path, platform, version, certificate, architecture='arm64', bu
                 offset += size
             require(device, 'IPA is not an iOS device binary')
     elif platform in ('Android', 'Android Large Screen'):
+        verify_android_size(path.stat().st_size, architecture)
         require(certificate == ANDROID_CERTIFICATE and apk_certificate(path) == certificate, 'Android signing certificate changed')
         with zipfile.ZipFile(path) as archive:
             require(archive.testzip() is None, 'Corrupt APK')
@@ -289,6 +319,10 @@ def validate_release_scope(build, manifest, previous):
     require(manifest['version'] == version, 'Build and manifest versions differ')
     ids = [key for p in packages for key in package_ids(p)]
     require(ids and len(ids) == len(set(ids)), 'Expected distinct built platforms, including every declared edition')
+    require(not RETIRED_PLATFORM_IDS.intersection(ids), 'Cannot build a retired release target')
+    if version != previous.get('version'):
+        require(not any(p['id'] in RETIRED_PLATFORM_IDS for p in manifest['platforms']),
+                'A new version cannot include retired release platforms')
     replace_android = build.get('replaceAndroidBuild', False)
     require(type(replace_android) is bool, 'Invalid Android replacement flag')
     if replace_android:
@@ -296,12 +330,23 @@ def validate_release_scope(build, manifest, previous):
                 and packages[0].get('architecture', 'arm64') == 'arm64'
                 and packages[0]['file'].endswith('.apk'),
                 'Same-build replacement only supports the Android phone/tablet APK')
+    if build.get('generatedChangelog') and version != previous['version']:
+        require({p['id'] for p in manifest['platforms']} == set(ids) == ACTIVE_PLATFORM_IDS
+                and any(package_ids(p) == ANDROID_LARGE_IDS for p in packages),
+                'A new version requires all 11 release entries with a universal car APK')
+        require(all(type(p.get('build')) is int and p['build'] == 1 and p['source'] == build['source'] for p in packages),
+                'New release packages must all use build 1 and the planned source')
+    prior_notes = previous.get('updateNotes', [])
+    note_targets = {} if replace_android else {
+        key: p.get('build', 0) for p in packages for key in package_ids(p)
+    }
+    validate_note_history(manifest.get('updateNotes', []), prior_notes, note_targets, version)
     manifest_ids = [p['id'] for p in manifest['platforms']]
     require(len(manifest_ids) == len(set(manifest_ids)), 'Duplicate manifest platform')
     if build.get('partialRelease'):
         prior = {p['id']: p for p in previous['platforms']}
         require(version == previous['version'] and set(prior) == set(manifest_ids) and set(ids) <= set(prior), 'Platform patches must preserve the release and platform list')
-        shared_keys_excluded = {'platforms', 'history'}
+        shared_keys_excluded = {'platforms', 'history', 'updateNotes'}
         require({k: v for k, v in manifest.items() if k not in shared_keys_excluded} == {k: v for k, v in previous.items() if k not in shared_keys_excluded}, 'Platform patches must preserve shared release information')
         require(preserves_release_history(manifest.get('history', []), previous.get('history', []), version), 'Platform patches may only add notes to the current release history')
         current = {p['id']: p for p in manifest['platforms']}
@@ -355,8 +400,10 @@ def validate_bundle(bundle, native_verifier=verify_native):
             require(entry['file'] == name and entry['size'] == package['bytes'] and entry['sha256'] == package['sha256'] and entry['status'] == 'available', 'Manifest does not match package: ' + name)
             require({c['id'] for c in entry['channels']} == {'github', 'gitee'} and len(entry['channels']) == 2, 'Expected both download channels')
             require(entry.get('build', 0) == number, 'Manifest build does not match package')
+            if build.get('generatedChangelog'):
+                require(entry.get('sourceCommit') == package['source'], 'Changelog source does not match package')
         if len(entries) == 2:
-            require(all(p.get('architecture') == 'ARM64 / ARMv7' for p in entries) and
+            require(all(p.get('architecture') == ANDROID_LARGE_UNIVERSAL_LABEL for p in entries) and
                     {c['id']: c['url'] for c in entries[0]['channels']} == {c['id']: c['url'] for c in entries[1]['channels']}, 'Universal APK entries must share both download channels')
         args = (path, package['platform'], version, certificate, package.get('architecture', 'arm64'))
         native_verifier(*args, number) if number else native_verifier(*args)
@@ -378,6 +425,11 @@ def validate_bundle(bundle, native_verifier=verify_native):
             filename = f'{Path(name).stem}-{revision}.json'
             require((bundle / filename).read_bytes() == (bundle / name).read_bytes(), 'Patch license notice differs from original')
             metadata.append(filename)
+    if (bundle / 'ios-bridge-acl.json').exists():
+        ios = next((p for p in packages if package_id(p) == 'ios'), None)
+        require(ios is not None, 'Unexpected iOS bridge ACL report')
+        validate_ios_acl(bundle / 'ios-bridge-acl.json', ios)
+        metadata.append('ios-bridge-acl.json')
     for name in metadata:
         path = bundle / name
         assets.append({'name': name, 'size': path.stat().st_size, 'sha256': digest(path), 'binary': False})
@@ -394,4 +446,6 @@ def validate_bundle(bundle, native_verifier=verify_native):
     return {'version': version, 'source': source, 'tag': 'v' + version, 'manifest': manifest, 'previous': previous,
             'assets': assets, 'notes': notes, **({'updater': updater} if updater is not None else {}),
             **({'previousUpdater': previous_updater} if previous_updater is not None else {}),
+            **({'appendChangelog': True} if build.get('generatedChangelog') and build.get('partialRelease') else {}),
+            'changedPlatforms': sorted(key for p in packages for key in package_ids(p)),
             'ciRuns': build.get('ciRuns', {}), 'platformSources': {**{p['platform']: p['source'] for p in build['platforms']}, **{package_id(p): p['source'] for p in build['platforms']}}, 'revision': build.get('packageRevision', source[:7])}

@@ -40,13 +40,19 @@ pub struct DownloadRemovalResult {
 
 #[tauri::command]
 pub async fn download_remove_many(
+    proxy: State<'_, crate::infrastructure::media_proxy::MediaProxy>,
     database: State<'_, Database>,
     download_ids: Vec<String>,
     expected_account_session: String,
 ) -> Result<DownloadRemovalResult, CommandError> {
     let connection = database.0.lock().map_err(CommandError::database)?;
     super::account::check_account_session(&connection, &expected_account_session)?;
-    Ok(remove_downloads(&connection, download_ids))
+    let result = remove_downloads(&connection, download_ids);
+    let _ = crate::infrastructure::offline_subtitles::prune(
+        &connection,
+        proxy.cache().ok().map(|cache| cache.as_ref()),
+    );
+    Ok(result)
 }
 
 fn remove_downloads(connection: &rusqlite::Connection, ids: Vec<String>) -> DownloadRemovalResult {
@@ -138,31 +144,50 @@ pub async fn mobile_export_download(
         .map_err(CommandError::provider)
 }
 
+/// Arguments for [`download_track_v2`].
+///
+/// Tauri deserializes command arguments one by one, so a parameter object is
+/// the only way to keep this command readable without an arity suppression.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadTrackRequest {
+    pub expected_account_session: String,
+    pub track_id: String,
+    pub bvid: String,
+    pub cid: i64,
+    pub title: String,
+    pub target_directory: String,
+    pub skip_existing: Option<bool>,
+    pub audio_id: Option<u32>,
+    pub export_format: Option<String>,
+}
+
 #[tauri::command]
-pub async fn download_track(
+pub async fn download_track_v2(
     app: tauri::AppHandle,
     database: State<'_, Database>,
     provider: State<'_, BilibiliProvider>,
-    track_id: String,
-    bvid: String,
-    cid: i64,
-    title: String,
-    target_directory: String,
-    skip_existing: Option<bool>,
-    audio_id: Option<u32>,
-    export_format: Option<String>,
+    request: DownloadTrackRequest,
 ) -> Result<bool, CommandError> {
+    let DownloadTrackRequest {
+        expected_account_session,
+        track_id,
+        bvid,
+        cid,
+        title,
+        target_directory,
+        skip_existing,
+        audio_id,
+        export_format,
+    } = request;
     use crate::infrastructure::diagnostics::{Area, Outcome, Step, Trace};
-    let (expected_profile, expected_session) = {
+    let expected_profile = {
         let connection = database
             .0
             .lock()
             .map_err(|_| CommandError::database("数据库正忙"))?;
-        (
-            crate::interface::media::profile(&database),
-            crate::infrastructure::database::account_session(&connection)
-                .map_err(CommandError::database)?,
-        )
+        super::account::check_account_session(&connection, &expected_account_session)?;
+        crate::interface::media::profile(&database)
     };
     let mut trace = Trace::for_profile(&app, expected_profile.clone(), Area::Download);
     trace.event.bvid = Some(bvid.clone());
@@ -218,7 +243,7 @@ pub async fn download_track(
             .0
             .lock()
             .map_err(|_| CommandError::database("数据库正忙"))?;
-        super::account::check_account_session(&connection, &expected_session)?;
+        super::account::check_account_session(&connection, &expected_account_session)?;
         if LibraryRepository::get(&connection, &track_id)
             .map_err(CommandError::database)?
             .is_none()
@@ -250,7 +275,7 @@ pub async fn download_track(
             .await
             .map_err(CommandError::provider)?;
         let connection = database.0.lock().map_err(CommandError::database)?;
-        super::account::check_account_session(&connection, &expected_session)?;
+        super::account::check_account_session(&connection, &expected_account_session)?;
         return Ok(saved);
     }
     trace.emit(stage, Outcome::Succeeded, None);
@@ -260,50 +285,20 @@ pub async fn download_track(
         .playback_source_with_quality(&bvid, cid, requested_audio)
         .await
         .map_err(CommandError::bilibili)?;
-    if requested_audio != 0 && source.quality_id != requested_audio {
-        return Err(CommandError::validation(
-            "当前视频或账号无法获取所选音质，请重新选择",
-        ));
-    }
+    let format = download_media_format(&source, requested_audio, export_format)?;
     let loudness = provider.cached_loudness(&bvid, cid).await;
     trace.event.actual_quality = Some(source.quality_id);
     trace.event.codec = Some(source.codecs.clone());
-    let lossless = source.codecs.eq_ignore_ascii_case("flac");
-    if export_format == "flac" && !lossless {
-        return Err(CommandError::validation(
-            "当前音源没有可用的无损音轨，请选择 AAC 或其他视频",
-        ));
-    }
-    let original_extension = audio_download_extension(&source.mime_type, &source.codecs)
-        .ok_or_else(|| CommandError::validation("这个音频格式暂不支持下载"))?;
-    let extract_flac = lossless && original_extension == "m4a" && export_format != "original";
-    let extension = if extract_flac {
-        "flac"
-    } else {
-        original_extension
-    };
-    let quality_tag = if lossless {
-        "HiRes".to_owned()
-    } else {
-        format!("AAC-{}k", (source.bandwidth + 500) / 1000)
-    };
-    let target = directory.join(format!(
-        "{}-{}-{}-{}.{}",
-        safe_filename(&title),
-        bvid,
-        cid,
-        quality_tag,
-        extension
-    ));
+    let target = directory.join(download_filename(&title, &bvid, cid, &format.quality_tag, format.extension));
     let download_id = uuid::Uuid::new_v4().to_string();
-    let temporary = target.with_extension(format!("{download_id}.part"));
-    let converted = target.with_extension(format!("{download_id}.flac.part"));
+    let temporary = directory.join(format!(".download-{download_id}.part"));
+    let converted = directory.join(format!(".download-{download_id}.flac.part"));
     {
         let connection = database
             .0
             .lock()
             .map_err(|_| CommandError::database("数据库正忙"))?;
-        super::account::check_account_session(&connection, &expected_session)?;
+        super::account::check_account_session(&connection, &expected_account_session)?;
         let active: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM downloads WHERE track_id=?1 AND status IN ('queued','downloading'))", [&track_id], |row| row.get(0)).map_err(CommandError::database)?;
         if active {
             return Err(CommandError::validation("这首歌曲正在下载中"));
@@ -333,17 +328,21 @@ pub async fn download_track(
                 .map_err(std::io::Error::other)?;
         trace.event.http = Some(response.status().as_u16());
         let total = response.content_length().map(|value| value as i64);
-        if let Ok(connection) = database.0.lock() {
+        if let Ok(connection) = database.0.lock()
+            && super::account::check_account_session(&connection, &expected_account_session).is_ok()
+        {
             let _ = DownloadRepository::progress(&connection, &download_id, 0, total);
         }
         let mut file = tokio::fs::File::create(&temporary).await?;
         let mut received = 0_i64;
         let mut last_reported = 0_i64;
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
             file.write_all(&chunk).await?;
             received += chunk.len() as i64;
             if received - last_reported >= 512 * 1024 {
-                if let Ok(connection) = database.0.lock() {
+                if let Ok(connection) = database.0.lock()
+                    && super::account::check_account_session(&connection, &expected_account_session).is_ok()
+                {
                     let _ =
                         DownloadRepository::progress(&connection, &download_id, received, total);
                 }
@@ -356,7 +355,7 @@ pub async fn download_track(
         file.flush().await?;
         drop(file);
         trace.event.bytes = Some(received as u64);
-        if extract_flac {
+        if format.extract_flac {
             trace.emit(stage, Outcome::Succeeded, None);
             stage = Step::Convert;
             trace.emit(stage, Outcome::Started, None);
@@ -392,12 +391,13 @@ pub async fn download_track(
                 .0
                 .lock()
                 .map_err(|_| CommandError::database("数据库正忙"))?;
+            super::account::check_account_session(&connection, &expected_account_session)?;
             DownloadRepository::complete(&connection, &download_id, received)
                 .map_err(CommandError::database)?;
             if let Some(descriptor) = loudness.as_ref() {
                 let _ = LoudnessRepository::save_for_session(
                     &connection,
-                    &expected_session,
+                    &expected_account_session,
                     descriptor,
                 );
             }
@@ -406,13 +406,25 @@ pub async fn download_track(
         Err(error) => {
             let _ = tokio::fs::remove_file(&temporary).await;
             let _ = tokio::fs::remove_file(&converted).await;
-            if let Ok(connection) = database.0.lock() {
+            if let Ok(connection) = database.0.lock()
+                && super::account::check_account_session(&connection, &expected_account_session).is_ok()
+            {
                 let _ = DownloadRepository::fail(&connection, &download_id, &error.to_string());
             }
             Err(CommandError::provider(format!("下载失败: {error}")))
         }
     }
     }.await;
+    if operation.is_ok() {
+        crate::infrastructure::offline_media::schedule(
+            &app,
+            track_id,
+            bvid,
+            cid,
+            expected_account_session,
+            None,
+        );
+    }
     match &operation {
         Ok(true) => trace.emit(stage, Outcome::Succeeded, None),
         Ok(false) => trace.emit(stage, Outcome::Skipped, None),
@@ -431,6 +443,92 @@ pub async fn download_track(
     operation
 }
 
+/// Deprecated flat-argument form of [`download_track_v2`], kept for plugin and
+/// older frontend builds. New callers must use the `_v2` command.
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "deprecated flat IPC shim; use download_track_v2"
+)]
+pub async fn download_track(
+    app: tauri::AppHandle,
+    database: State<'_, Database>,
+    provider: State<'_, BilibiliProvider>,
+    expected_account_session: String,
+    track_id: String,
+    bvid: String,
+    cid: i64,
+    title: String,
+    target_directory: String,
+    skip_existing: Option<bool>,
+    audio_id: Option<u32>,
+    export_format: Option<String>,
+) -> Result<bool, CommandError> {
+    eprintln!(
+        "[deprecated] download_track is deprecated; use download_track_v2 with a request object"
+    );
+    download_track_v2(
+        app,
+        database,
+        provider,
+        DownloadTrackRequest {
+            expected_account_session,
+            track_id,
+            bvid,
+            cid,
+            title,
+            target_directory,
+            skip_existing,
+            audio_id,
+            export_format,
+        },
+    )
+    .await
+}
+
+struct DownloadMediaFormat {
+    extension: &'static str,
+    quality_tag: String,
+    extract_flac: bool,
+}
+
+fn download_media_format(
+    source: &crate::infrastructure::providers::bilibili::PlaybackSource,
+    requested_audio: u32,
+    export_format: &str,
+) -> Result<DownloadMediaFormat, CommandError> {
+    if requested_audio != 0 && source.quality_id != requested_audio {
+        return Err(CommandError::validation(
+            "当前视频或账号无法获取所选音质，请重新选择",
+        ));
+    }
+    let lossless = source.codecs.eq_ignore_ascii_case("flac");
+    if export_format == "flac" && !lossless {
+        return Err(CommandError::validation(
+            "当前音源没有可用的无损音轨，请选择 AAC 或其他视频",
+        ));
+    }
+    let original_extension = audio_download_extension(&source.mime_type, &source.codecs)
+        .ok_or_else(|| CommandError::validation("这个音频格式暂不支持下载"))?;
+    let extract_flac = lossless && original_extension == "m4a" && export_format != "original";
+    let quality_tag = if original_extension == "mp4" {
+        "Original".to_owned()
+    } else if lossless {
+        "HiRes".to_owned()
+    } else {
+        format!("AAC-{}k", (source.bandwidth + 500) / 1000)
+    };
+    Ok(DownloadMediaFormat {
+        extension: if extract_flac {
+            "flac"
+        } else {
+            original_extension
+        },
+        quality_tag,
+        extract_flac,
+    })
+}
+
 // Preserve the source container. Bilibili Hi-Res is usually FLAC inside MP4:
 // renaming those bytes to .flac or .mp3 does not convert the audio.
 fn audio_download_extension(mime: &str, codecs: &str) -> Option<&'static str> {
@@ -442,7 +540,8 @@ fn audio_download_extension(mime: &str, codecs: &str) -> Option<&'static str> {
         .to_ascii_lowercase()
         .as_str()
     {
-        "audio/mp4" | "video/mp4" | "application/mp4" => Some("m4a"),
+        "audio/mp4" | "application/mp4" => Some("m4a"),
+        "video/mp4" => Some("mp4"),
         "audio/flac" | "audio/x-flac" => Some("flac"),
         "audio/aac" | "audio/x-aac" => Some("aac"),
         "audio/mpeg" => Some("mp3"),
@@ -451,8 +550,24 @@ fn audio_download_extension(mime: &str, codecs: &str) -> Option<&'static str> {
     }
 }
 
-fn safe_filename(title: &str) -> String {
-    let value: String = title
+// Leave room within the 255-byte limit for Android MediaStore's pending prefix.
+const MAX_DOWNLOAD_FILENAME_BYTES: usize = 235;
+
+fn download_filename(
+    title: &str,
+    bvid: &str,
+    cid: i64,
+    quality_tag: &str,
+    extension: &str,
+) -> String {
+    let suffix = format!("-{bvid}-{cid}-{quality_tag}.{extension}");
+    let title = safe_filename(title, MAX_DOWNLOAD_FILENAME_BYTES - suffix.len());
+    format!("{title}{suffix}")
+}
+
+fn safe_filename(title: &str, max_bytes: usize) -> String {
+    let mut value = String::new();
+    for character in title
         .chars()
         .filter(|character| {
             !matches!(
@@ -461,7 +576,12 @@ fn safe_filename(title: &str) -> String {
             ) && !character.is_control()
         })
         .take(80)
-        .collect();
+    {
+        if value.len() + character.len_utf8() > max_bytes {
+            break;
+        }
+        value.push(character);
+    }
     let value = value.trim().trim_matches('.');
     if value.is_empty() {
         "未命名歌曲".into()
@@ -535,7 +655,59 @@ mod tests {
     }
     #[test]
     fn filename_removes_cross_platform_reserved_characters() {
-        assert_eq!(super::safe_filename("a/b:c*?\"<>|"), "abc");
-        assert_eq!(super::safe_filename("..."), "未命名歌曲");
+        assert_eq!(super::safe_filename("a/b:c*?\"<>|", 80), "abc");
+        assert_eq!(super::safe_filename("...", 80), "未命名歌曲");
+    }
+
+    #[test]
+    fn downloads_keep_progressive_mp4_and_reject_unavailable_explicit_quality() {
+        use super::{download_filename, download_media_format};
+        use crate::infrastructure::providers::bilibili::PlaybackSource;
+        let source = PlaybackSource {
+            quality_id: 0,
+            audio_url: "https://cdn.test/sample.mp4".into(),
+            backup_urls: vec![],
+            mime_type: "video/mp4".into(),
+            codecs: String::new(),
+            bandwidth: 321_907,
+        };
+        for export in ["auto", "original"] {
+            let format = download_media_format(&source, 0, export).unwrap();
+            assert!(!format.extract_flac);
+            assert_eq!(format.extension, "mp4");
+            assert_eq!(
+                download_filename(
+                    "Sample",
+                    "BV1fs411U7ot",
+                    3939226,
+                    &format.quality_tag,
+                    format.extension
+                ),
+                "Sample-BV1fs411U7ot-3939226-Original.mp4"
+            );
+        }
+        assert!(download_media_format(&source, 0, "flac").is_err());
+        assert!(download_media_format(&source, 30280, "auto").is_err());
+    }
+
+    #[test]
+    fn download_filename_fits_media_store_without_cutting_multibyte_characters() {
+        use super::download_filename;
+
+        let bvid = "BV1v5wyzBESJ";
+        let cid = 25_704_793_303;
+        let suffix = format!("-{bvid}-{cid}-HiRes.flac");
+        for character in ["歌", "🎵"] {
+            let title = character.repeat(80);
+            let filename = download_filename(&title, bvid, cid, "HiRes", "flac");
+            assert!(format!(".pending-1795573281-{filename}").len() <= 255);
+            let truncated_title = filename.strip_suffix(&suffix).unwrap();
+            assert!(title.starts_with(truncated_title));
+            assert!(truncated_title.len() + character.len() + suffix.len() > 235);
+        }
+        assert_eq!(
+            download_filename("歌名", bvid, cid, "AAC-192k", "m4a"),
+            format!("歌名-{bvid}-{cid}-AAC-192k.m4a")
+        );
     }
 }

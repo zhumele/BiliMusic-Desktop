@@ -19,12 +19,86 @@ npm run tauri dev
 
 `npm run dev` 仅提供浏览器界面预览。平台请求、数据库、下载与登录需要通过原生窗口运行。
 
+插件声明、独立预览工具和签名安装测试见 [插件开发](PLUGINS.md)。
+
 ```bash
-npm test
+npm run test
 npm run build
+npm run lint
+npm run format:check
+npm run security
+npm run audit:deps
+npm run cpd
+npm run ohos:lint
 npm run test:rust
 cargo fmt --check --manifest-path src-tauri/Cargo.toml
+npm run check:rust:lint
+npm run check:rust:deps
 ```
+
+`npm run lint` 运行 ESLint 的各插件推荐预设（含类型感知规则、SonarJS 和无障碍规则）；
+`npm run format:check` 用 oxfmt 校验格式，`npm run format` 就地重写。两者都不做“只挑几条规则”
+的裁剪，新增告警应先修代码；结构性规则（认知复杂度、嵌套三元表达式、React Compiler 规则）
+目前保持在 warning，后续单独收敛。
+
+`npm run audit:deps` 要求 npm 依赖没有 high 及以上的漏洞；`npm run check:rust:deps` 用
+`src-tauri/deny.toml` 检查 RustSec 公告、许可证、来源与通配符依赖。
+`npm run check:rust:lint` 以 `-D warnings` 运行 clippy，CI 与本地使用同一门槛。
+本机 npm 镜像若不实现 audit 接口，需加 `--registry=https://registry.npmjs.org`。
+
+`npm run security` 是依赖扫描之外的安全门槛：
+
+- ESLint 引入 `eslint-plugin-security` 与 `eslint-plugin-no-unsanitized`，拦截
+  `dangerouslySetInnerHTML`、`innerHTML` 赋值、`insertAdjacentHTML`、`eval` 和
+  `new Function`；动态 `import()` 只在测试/脚本里出现，不启用该规则。
+- `scripts/security-audit.mjs` 检查 Tauri CSP（禁止 `unsafe-eval`、通配来源和
+  `script-src https:`）、capabilities 只允许已审阅的权限命名空间、更新公钥与
+  `update-public-key.txt` 一致、渲染层没有注入 sink 和明文 HTTP 来源、Rust 的
+  `unsafe` 只出现在 `src-tauri/unsafe-allowlist.json` 列出的 FFI 文件、工作流都声明了
+  顶层 `permissions` 且不使用 `pull_request_target`、Android WebView 启用 HTTPS scheme。
+  新增 capabilities、使用 `unsafe` 或修改 CSP 时，必须同步修改对应允许列表并说明原因。
+- `secretlint` 用推荐规则扫描工作区里的凭据；`.env.example` 的占位符和测试夹具用
+  `secretlint-disable-next-line` 标注，不要整文件忽略。
+- GitHub 上另有 `security.yml`（CodeQL `security-extended`）。
+  npm 和 Rust 依赖漏洞分别由 `npm audit` 和 `cargo deny` 检查。
+  Secretlint 与策略审计仍在 `build.yml` 和 `android.yml` 里跑，本地与 CI 的命令一致。
+
+`npm run cpd` 用 jscpd 按 `.jscpd.json` 检查 TS/JS/CSS/Rust/Kotlin/Swift 的重复代码，
+只报告克隆位置，重复率超过 5% 才返回非零。默认设置（`min-lines 10`）当前基线是
+53 个克隆 / 0.56%（按行）；加 `--min-lines 5` 可以看到 1.3% 左右的细碎片段（主要是
+Rust 提供商样板）。重构按模块单独进行，不要求为了通过检查而拆散可读代码。
+
+iOS 的 Swift 代码由 `ios-lint` 工作流运行 SwiftLint 和 SwiftFormat 检查，配置见
+`.swiftlint.yml` 和 `.swiftformat`。本机装好工具后可运行工作流中的同一组命令。
+SwiftLint 使用默认规则集，只为 `PlayerPlugin.swift` 这个单一插件对象
+放开了文件/类型/函数长度与圈复杂度的上限（数值等于当前最大值，继续增长会失败）。
+修改 `native/ios-player` 时还会触发 iOS 无签名归档构建，用来编译验证 Swift 改动。
+
+Android 原生插件的 Kotlin 代码用 ktlint 官方规则检查，在生成工程后运行：
+
+```bash
+npm run android:init
+cd src-tauri/gen/android
+./gradlew :tauri-plugin-android-player:ktlintCheck
+```
+
+Android 的安全 lint 用 `npm run android:lint`，它同时分析 app 与播放器插件，并要求本次运行
+产生新的报告；生成的 app 模块自带 `GestureBackNavigation`、`local.properties` 等与安全无关的
+error，所以不沿用 Gradle 的“任何 error 都失败”，只让导出的组件、`UnsafeIntentLaunch`、
+JavaScript 接口、SSL/TLS 校验等安全项阻塞。`SetJavaScriptEnabled` 出现在登录 WebView 中，
+以 `NOTE` 报告但不失败。
+
+HarmonyOS 的 ArkTS 代码用 DevEco Studio 自带的 Code Linter 检查（不需要先构建 HAP）：
+
+```bash
+npm run ohos:lint
+```
+
+脚本会把 `native/ohos-player/ohos`、`platforms/ohos/EntryAbility.ets` 和共享的
+`src/domain/shuffle.ts` 复制到一个临时工程骨架里，用 `platforms/ohos/code-linter.json5`
+的推荐规则集（性能、正确性、安全、跨设备）检查，发现任何问题都返回非零。工具链默认从
+`D:/OHOS/DevEco Studio`、`/Applications/DevEco-Studio.app/Contents` 或 `DEVECO_HOME`
+查找；没有 DevEco Studio 时打印提示并跳过。
 
 联网提供商测试默认跳过，可用 `npm run test:rust -- -- --ignored` 单独执行。它们受平台风控与服务可用性影响，不作为普通 CI 的通过条件。
 
@@ -73,7 +147,7 @@ macOS 使用完整应用包的 ad-hoc 临时签名，并从最终 DMG 验证签�
 
 鸿蒙构建直接使用同一份 `src` 前端和 `src-tauri/src` Rust 后端。页面、样式、SQLite、搜索、歌单、歌词以及账号统计／WebDAV 合并协议均在共享代码中修改；`native/ohos-player` 只负责 AVPlayer、AVSession、后台播放、Asset Store 凭据存储和系统 WebDAV 上传接口。移动端通用样式使用 `data-layout="mobile"`，系统差异仍通过 `src/services/platform.ts` 和统一播放器接口选择。
 
-鸿蒙使用社区 Tauri OHOS 实验分支，官网提供未签名测试包。固定依赖见 `platforms/ohos/toolchain-pins.json` 和专用 `Cargo.lock`；原有四端的 Cargo 依赖、iOS Tao 修复和构建命令保持独立。构建脚本从主 Cargo 清单提取公共依赖，在忽略的 `artifacts/ohos` 中生成配置并链接共享源文件，不维护前端或业务逻辑副本。社区运行时来自 [tauri-harmony 固定版本](https://github.com/LeenHawk/tauri-harmony)，各组件保留上游 MIT／Apache-2.0 等许可证；SDK 需自行安装和同意华为协议，不包含在源码中。
+鸿蒙使用社区 Tauri OHOS 实验分支，官网提供未签名测试包。固定依赖见 `platforms/ohos/toolchain-pins.json` 和专用 `Cargo.lock`；鸿蒙原生运行时有独立的锁文件和构建命令。构建脚本从主 Cargo 清单提取公共依赖，在忽略的 `artifacts/ohos` 中生成配置并链接共享源文件，不维护前端或业务逻辑副本。社区运行时来自 [tauri-harmony 固定版本](https://github.com/LeenHawk/tauri-harmony)，各组件保留上游 MIT／Apache-2.0 等许可证；SDK 需自行安装和同意华为协议，不包含在源码中。
 
 macOS ARM 环境需要 DevEco Studio、Rust、Python 3.12+ 以及 `npm ci`。默认 SDK 位于 `/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony`；其他安装位置可用 `DEVECO_HOME`（Studio 的 `Contents` 目录）和 `OHOS_HOME` 指定。
 
@@ -124,6 +198,15 @@ npm run ohos:build    # 共用前端构建 + ARM64 HAP
 - 临时兼容出口只转发到唯一实现；迁移完成删除旧实现，不长期维护双写和两套真源。
 - 新增抽象必须对应真实重复或生命周期问题，不引入万能 controller、全局事件总线或只有一处用途的框架。
 
+### 插件宿主边界
+
+- 宿主管理运行隔离、生命周期、平台适配、界面容器和通用 SDK。读取、写入、同步、网络和账号能力都有明确的权限、资源范围、会话校验与取消语义。任何同等授权的插件均通过同一接口调用。
+- 插件默认用一份源码和一个签名包覆盖各端。通用 SDK 在各端保持方法、类型、错误码及用户授权语义一致。系统和窗口差异由宿主适配。只有平台专有能力按平台声明，通过同一能力查询报告可用性。自定义页面沿用宿主的引擎基线，新增引擎要求按平台写入签名清单并在真实引擎验证。 [插件包兼容性](plugin-platform/PACKAGE.md#页面兼容性)
+- 多个插件可复用的业务用例可以封装在宿主 SDK，例如曲目搜索与匹配、原子歌单写入、用来源补全曲目信息、恢复及同步记录。接口用领域对象、操作意图和明确输入描述。插件决定何时调用、选择哪个来源、如何组合这些流程。
+- 插件包管理本插件的页面、业务流程、上游字段映射、推荐或匹配规则、缓存、数据迁移和同步策略。内置作者的插件也走市场安装和公开 SDK。宿主按资源归属、授权范围和平台能力做判断，禁止硬编码插件 ID、插件名称或具体插件功能来决定执行路径。
+- 缺少接口时先明确对任意插件都成立的能力契约，例如按账号读取经过授权的命名数据集、通过签名服务描述发起受限请求、按命名空间读写同步数据。宿主保管密钥、凭据和底层协议，插件自行选择数据、解释结果和编排操作。
+- 旧数据暴露由显式、只读、最小权限的迁移契约管理。解析、合并、去重和写入由插件执行。新增接口需验证第二个插件可按同一契约使用，越权访问会被拒绝，并验证只替换插件包即可改变该功能。
+
 ### 测试与验收
 
 - 竞态测试控制请求完成顺序，覆盖迟到失败、ABA、切账号、重复及乱序响应。复现必须成为能挡住回归的测试。
@@ -167,3 +250,12 @@ npm run ohos:build    # 共用前端构建 + ARM64 HAP
 - 字幕按文件字节限制读取，不按条数静默截断。区分客户端丢失与上游未提供的字幕，缺失后段不能复制末句冒充完整字幕。
 - 自动对齐使用单调匹配链估计整体偏移，比较时统一繁简体并排除制作信息；原文和逐字时间保持不变。否决证据必须在两条时间轴上符合相同的前后锚点，且不能复用已解释的歌词或字幕，避免把其他遍副歌当成段落漂移。稀疏 ASR 依据有效正文、独立内容和时间跨度判断；不能为了提高通过率接受真实速度变化或同等可信的重复段落，详见 [自动歌词对齐](LYRIC_ALIGNMENT.md)。
 - 系统标题歌词的设置、数据来源和文字清理跨端复用。Android 和鸿蒙按开关和原生时钟发布当前曲目标题，蓝牙输出也使用同一开关。队列保留真实曲目信息。此偏好只保存在当前设备。
+
+## UI 控件与主题规范
+
+- 普通、主、次级、幽灵和危险操作复用 `.ui-btn` 系列或现有同类组件。保留全局低优先级按钮重置。
+- 背景、边框与文字使用 `--base`、`--panel`、`--panel-raised`、`--line`、`--ink` 等语义变量。必须为白色的二维码静区和开关圆钮用 `theme-white` 注释标明。
+- 默认品牌色强调使用 `--brand-accent`，启用插件主题时它跟随 `--cyan`。插件主题下实心主按钮使用主题指定的 `--extension-accent-foreground`，危险、失败、红心和未读提示保留语义色。
+- 选择列表使用共享 `Select`，提供可访问名称。车机入口使用稳定的 `data-focus`。
+- 列表排序、搜索和多选使用列表工具栏。保留键盘焦点与移动端原生文本编辑能力。
+- 修改控件后检查默认明暗与插件主题，以及桌面窄窗、手机和适用的车机布局。运行 `npm test` 验证控件守护测试。

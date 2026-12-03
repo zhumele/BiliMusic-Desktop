@@ -118,32 +118,57 @@ pub async fn bili_video_chapters(
         .map_err(CommandError::bilibili)
 }
 #[tauri::command]
-pub async fn bili_subtitles(
-    provider: State<'_, BilibiliProvider>,
+pub async fn bili_subtitles<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     bvid: String,
     cid: i64,
+    offline_only: Option<bool>,
 ) -> Result<Vec<SubtitleChoice>, CommandError> {
-    provider
-        .subtitles(&bvid, cid)
+    subtitle_request(&app, bvid, cid)?
+        .choices(&app, offline_only.unwrap_or(false))
         .await
-        .map_err(CommandError::bilibili)
 }
+
 #[tauri::command]
-pub async fn bili_subtitle_lines(
-    provider: State<'_, BilibiliProvider>,
+pub async fn bili_subtitle_lines<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     bvid: String,
     cid: i64,
     language: String,
+    offline_only: Option<bool>,
 ) -> Result<Vec<SubtitleLine>, CommandError> {
-    let lines = provider
-        .subtitle_lines(&bvid, cid, &language)
-        .await
-        .map_err(CommandError::bilibili)?;
+    let lines = subtitle_request(&app, bvid, cid)?
+        .lines(&app, &language, offline_only.unwrap_or(false))
+        .await?;
     if lines.is_empty() {
         return Err(CommandError::validation("这份字幕没有可显示的内容"));
     }
     Ok(lines)
 }
+
+fn subtitle_request<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    bvid: String,
+    cid: i64,
+) -> Result<crate::infrastructure::offline_subtitles::SubtitleRequest, CommandError> {
+    let proxy = app.state::<crate::infrastructure::media_proxy::MediaProxy>();
+    crate::infrastructure::offline_subtitles::SubtitleRequest::new(
+        &app.state::<Database>(),
+        proxy.cache().ok().map(|cache| cache.as_ref()),
+        bvid,
+        cid,
+        None,
+    )
+}
+
+#[tauri::command]
+pub fn media_set_subtitle_preference(
+    offline_media: State<'_, crate::infrastructure::offline_media::OfflineMedia>,
+    language: Option<String>,
+) {
+    offline_media.set_preference(language);
+}
+
 pub fn profile(database: &Database) -> String {
     std::fs::read_to_string(database.1.join("active-profile")).unwrap_or_default()
 }
@@ -339,23 +364,42 @@ pub async fn listening_hydrate_tags(
         .map_err(CommandError::database)
 }
 
+/// Arguments for [`bili_creator_catalog_v2`].
+///
+/// Tauri deserializes command arguments one by one, so a parameter object is
+/// the only way to keep this command readable without an arity suppression.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatorCatalogRequest {
+    pub action: String,
+    pub keyword: Option<String>,
+    pub mid: Option<i64>,
+    pub page: Option<u32>,
+    pub order: Option<String>,
+    pub expected_account_session: Option<String>,
+}
+
 #[tauri::command]
-pub async fn bili_creator_catalog(
+pub async fn bili_creator_catalog_v2(
     provider: State<'_, BilibiliProvider>,
     database: State<'_, Database>,
-    action: String,
-    keyword: Option<String>,
-    mid: Option<i64>,
-    page: Option<u32>,
-    expected_account_session: Option<String>,
+    request: CreatorCatalogRequest,
 ) -> Result<Value, CommandError> {
+    let CreatorCatalogRequest {
+        action,
+        keyword,
+        mid,
+        page,
+        order,
+        expected_account_session,
+    } = request;
     if action == "following" {
         let session = expected_account_session
             .as_deref()
             .ok_or_else(|| CommandError::validation("ACCOUNT_SESSION_EXPIRED"))?;
         let scoped_provider = authenticated_provider(&database, session).await?;
         let result = scoped_provider
-            .creator_catalog(&action, "", 0, page.unwrap_or(1))
+            .creator_catalog(&action, "", 0, page.unwrap_or(1), None)
             .await;
         let c = database.0.lock().map_err(CommandError::database)?;
         check_account_session(&c, session)?;
@@ -367,9 +411,45 @@ pub async fn bili_creator_catalog(
             keyword.as_deref().unwrap_or(""),
             mid.unwrap_or(0),
             page.unwrap_or(1),
+            order.as_deref(),
         )
         .await
         .map_err(CommandError::bilibili)
+}
+
+/// Deprecated flat-argument form of [`bili_creator_catalog_v2`], kept for
+/// plugin and older frontend builds. New callers must use the `_v2` command.
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "deprecated flat IPC shim; use bili_creator_catalog_v2"
+)]
+pub async fn bili_creator_catalog(
+    provider: State<'_, BilibiliProvider>,
+    database: State<'_, Database>,
+    action: String,
+    keyword: Option<String>,
+    mid: Option<i64>,
+    page: Option<u32>,
+    order: Option<String>,
+    expected_account_session: Option<String>,
+) -> Result<Value, CommandError> {
+    eprintln!(
+        "[deprecated] bili_creator_catalog is deprecated; use bili_creator_catalog_v2 with a request object"
+    );
+    bili_creator_catalog_v2(
+        provider,
+        database,
+        CreatorCatalogRequest {
+            action,
+            keyword,
+            mid,
+            page,
+            order,
+            expected_account_session,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
+#[cfg(any(windows, target_os = "macos", test))]
 use super::GlobalBinding;
 use serde::Serialize;
+#[cfg(any(windows, target_os = "macos", test))]
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default, Debug, Serialize)]
@@ -14,29 +16,42 @@ pub struct BindingError {
     pub message: String,
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 pub struct ActiveBinding {
     pub action: String,
+    // Only the Windows message pump matches registrations; macOS dispatches
+    // through the captured callback and reads just `action`.
+    #[cfg(any(windows, test))]
     pub modifiers: u32,
+    #[cfg(any(windows, test))]
     pub key: u32,
 }
 
+#[cfg(any(windows, test))]
 impl ActiveBinding {
     pub fn matches_message(&self, parameter: isize) -> bool {
         self.modifiers == parameter as u32 & 0xf && self.key == (parameter as u32 >> 16) & 0xffff
     }
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 pub trait Registrar {
     fn unregister(&mut self, id: i32);
     fn register(&mut self, id: i32, modifiers: u32, key: u32) -> Result<(), u32>;
 }
 
 #[derive(Clone, Copy)]
+#[cfg(any(windows, target_os = "macos", test))]
 pub enum Platform {
+    #[cfg(any(windows, test))]
     Windows,
+    #[cfg(any(target_os = "macos", test))]
     Mac,
 }
 
+// The Windows entry point; other platforms register through `replace_for`
+// with their own platform, but the tests exercise this one everywhere.
+#[cfg(any(windows, test))]
 pub fn replace(
     bindings: &[GlobalBinding],
     registrar: &mut impl Registrar,
@@ -44,6 +59,7 @@ pub fn replace(
     replace_for(bindings, registrar, Platform::Windows)
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 pub fn replace_for(
     bindings: &[GlobalBinding],
     registrar: &mut impl Registrar,
@@ -62,8 +78,17 @@ pub fn replace_for(
             | (u32::from(binding.shift) << 2)
             | (u32::from(binding.meta) << 3);
         let key = match platform {
+            #[cfg(any(windows, test))]
             Platform::Windows => virtual_key(&binding.code),
+            #[cfg(any(target_os = "macos", test))]
             Platform::Mac => mac_key(&binding.code),
+        };
+        let Some(key) = key else {
+            result.errors.push(BindingError {
+                action: binding.action.clone(),
+                message: "此按键不能注册为全局快捷键".to_owned(),
+            });
+            continue;
         };
         let error = if !matches!(
             binding.action.as_str(),
@@ -76,7 +101,6 @@ pub fn replace_for(
                 | "volumeUp"
                 | "volumeDown"
         ) || binding.code == "Space"
-            || key.is_none()
             || (modifiers == 0
                 && !binding
                     .code
@@ -85,11 +109,9 @@ pub fn replace_for(
                     .is_some_and(|v| (1..=12).contains(&v)))
         {
             Some("此按键不能注册为全局快捷键".to_owned())
-        } else if !actions.insert(binding.action.clone()) || !keys.insert((modifiers, key.unwrap()))
-        {
+        } else if !actions.insert(binding.action.clone()) || !keys.insert((modifiers, key)) {
             Some("此全局快捷键与另一项设置冲突".to_owned())
         } else {
-            let key = key.unwrap();
             let id = active.len() as i32 + 1;
             let no_repeat = if matches!(
                 binding.action.as_str(),
@@ -105,7 +127,9 @@ pub fn replace_for(
                         id,
                         ActiveBinding {
                             action: binding.action.clone(),
+                            #[cfg(any(windows, test))]
                             modifiers,
+                            #[cfg(any(windows, test))]
                             key,
                         },
                     );
@@ -130,6 +154,7 @@ pub fn replace_for(
 
 // macOS virtual key codes are physical ANSI keyboard positions, rather than
 // Windows VK values. Keypad Enter is a separate key on macOS.
+#[cfg(any(target_os = "macos", test))]
 fn mac_key(code: &str) -> Option<u32> {
     Some(match code {
         "KeyA" => 0,
@@ -222,6 +247,7 @@ fn mac_key(code: &str) -> Option<u32> {
     })
 }
 
+#[cfg(any(windows, test))]
 fn virtual_key(code: &str) -> Option<u32> {
     if let Some(letter) = code.strip_prefix("Key").filter(|value| value.len() == 1) {
         return letter

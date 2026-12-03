@@ -1,4 +1,10 @@
 //! Shared native queue resolution. Android, iOS and Harmony do not need an active WebView.
+// Desktop builds compile this module only for its unit tests, so the callers of
+// its platform entry points are invisible to dead-code analysis there.
+#![cfg_attr(
+    not(any(target_os = "android", target_os = "ios", target_env = "ohos")),
+    allow(dead_code)
+)]
 use crate::domain::source_title::{SeasonSummary, SourceTitleContext};
 use crate::infrastructure::{
     database::Database,
@@ -200,6 +206,7 @@ fn validate_scope(
     Ok(active)
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) async fn resolve(app: &tauri::AppHandle, payload: Value) -> Result<Value, CommandError> {
     resolve_with_guard(app, payload, || true).await
 }
@@ -246,7 +253,7 @@ async fn resolve_inner(
     trace.event.bvid = track["source"]["bvid"].as_str().map(str::to_owned);
     trace.event.cid = track["source"]["cid"].as_u64();
     trace.event.engine = Some(if cfg!(target_os = "android") {
-        Engine::AndroidMediaPlayer
+        Engine::AndroidExoplayer
     } else if cfg!(target_os = "ios") {
         Engine::AvPlayer
     } else {
@@ -572,6 +579,36 @@ async fn resolve_inner(
     Ok(result)
 }
 
+pub(crate) fn record_diagnostic(app: &tauri::AppHandle, payload: &Value) {
+    use crate::infrastructure::{
+        database::account_session,
+        diagnostics::{Area, Diagnostics, Input},
+    };
+    let Some(expected) = payload["accountSession"].as_str() else {
+        return;
+    };
+    let expected_profile = payload["profile"].as_str();
+    let Ok(event) = serde_json::from_value::<Input>(payload["event"].clone()) else {
+        return;
+    };
+    if event.area != Area::Playback {
+        return;
+    }
+    let database = app.state::<Database>();
+    let Ok(connection) = database.0.lock() else {
+        return;
+    };
+    let Ok(owner) = current_profile(app) else {
+        return;
+    };
+    if account_session(&connection).ok().as_deref() != Some(expected)
+        || expected_profile.is_some_and(|profile| profile != owner)
+    {
+        return;
+    }
+    app.state::<Diagnostics>().record(Some(owner), event);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,34 +786,4 @@ mod visibility_tests {
             );
         }
     }
-}
-
-pub(crate) fn record_diagnostic(app: &tauri::AppHandle, payload: &Value) {
-    use crate::infrastructure::{
-        database::account_session,
-        diagnostics::{Area, Diagnostics, Input},
-    };
-    let Some(expected) = payload["accountSession"].as_str() else {
-        return;
-    };
-    let expected_profile = payload["profile"].as_str();
-    let Ok(event) = serde_json::from_value::<Input>(payload["event"].clone()) else {
-        return;
-    };
-    if event.area != Area::Playback {
-        return;
-    }
-    let database = app.state::<Database>();
-    let Ok(connection) = database.0.lock() else {
-        return;
-    };
-    let Ok(owner) = current_profile(app) else {
-        return;
-    };
-    if account_session(&connection).ok().as_deref() != Some(expected)
-        || expected_profile.is_some_and(|profile| profile != owner)
-    {
-        return;
-    }
-    app.state::<Diagnostics>().record(Some(owner), event);
 }

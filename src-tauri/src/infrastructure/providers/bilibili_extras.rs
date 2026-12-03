@@ -34,7 +34,7 @@ pub struct SeasonTrack {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parts: Option<Vec<VideoPart>>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleChoice {
     pub language: String,
@@ -42,7 +42,7 @@ pub struct SubtitleChoice {
     pub label: String,
     pub ai: bool,
 }
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleLine {
     pub time_ms: u64,
@@ -75,6 +75,7 @@ pub struct AudioQuality {
 pub struct MediaOptions {
     pub audio: Vec<QualityOption>,
     pub video: Vec<QualityOption>,
+    pub progressive_mp4: bool,
 }
 fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_owned()
@@ -380,7 +381,7 @@ fn parse_subtitle_lines(value: &Value) -> Vec<SubtitleLine> {
     lines
 }
 
-fn subtitle_language_key(language: &str) -> String {
+pub(crate) fn subtitle_language_key(language: &str) -> String {
     let tag = language.trim().to_ascii_lowercase();
     let tag = tag.strip_prefix("ai-").unwrap_or(&tag);
     let primary = if tag == "chi-yue" {
@@ -400,38 +401,52 @@ fn subtitle_language_key(language: &str) -> String {
     .to_string()
 }
 
-#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos", test))]
-fn preferred_subtitle_entry<'a>(data: &'a Value, preferred: Option<&str>) -> Option<&'a Value> {
-    let preferred_key = preferred.map(subtitle_language_key);
-    let preferred_ai = preferred.is_some_and(|tag| tag.starts_with("ai-"));
-    data["subtitle"]["subtitles"]
-        .as_array()?
-        .iter()
-        .filter_map(|entry| {
-            let language = entry["lan"]
-                .as_str()
-                .filter(|language| !language.is_empty())?;
-            Some((entry, language))
-        })
-        .min_by_key(|(_, language)| {
-            let ai = language.starts_with("ai-");
-            if preferred == Some(*language) {
-                0
-            } else if preferred_key
-                .as_ref()
-                .is_some_and(|key| !key.is_empty() && *key == subtitle_language_key(language))
-            {
-                if ai == preferred_ai { 1 } else { 2 }
-            } else if ai {
-                3
-            } else {
-                4
-            }
-        })
-        .map(|(entry, _)| entry)
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoDescription {
+    pub bvid: String,
+    pub title: String,
+    pub uploader_name: String,
+    pub published_at: Option<u64>,
+    pub description: Option<String>,
+}
+
+fn meaningful_description(text: &str) -> Option<&str> {
+    let text = text.trim();
+    (!text.is_empty() && text != "-").then_some(text)
+}
+
+impl From<DetailData> for VideoDescription {
+    fn from(detail: DetailData) -> Self {
+        let description = detail
+            .desc
+            .as_deref()
+            .and_then(meaningful_description)
+            .map(str::to_owned)
+            .or_else(|| {
+                let text: String = detail
+                    .desc_v2
+                    .as_array()?
+                    .iter()
+                    .filter_map(|part| part["raw_text"].as_str())
+                    .collect();
+                meaningful_description(&text).map(str::to_owned)
+            });
+        Self {
+            bvid: detail.bvid,
+            title: detail.title,
+            uploader_name: detail.owner.name,
+            published_at: detail.pubdate.filter(|date| *date > 0),
+            description,
+        }
+    }
 }
 
 impl BilibiliProvider {
+    pub async fn video_description(&self, bvid: &str) -> Result<VideoDescription, ProviderError> {
+        self.video_detail(bvid).await.map(VideoDescription::from)
+    }
+
     pub(super) async fn remember_pages(&self, epoch: u64, bvid: &str, parts: Vec<VideoPart>) {
         if parts.is_empty() {
             return;
@@ -445,15 +460,14 @@ impl BilibiliProvider {
                 cell.get()
                     .is_none_or(|(time, _)| time.elapsed() < CATALOG_TTL)
             });
-            if cache.len() >= 512 {
-                if let Some(key) = cache
+            if cache.len() >= 512
+                && let Some(key) = cache
                     .iter()
                     .filter_map(|(key, cell)| cell.get().map(|(time, _)| (key, time)))
                     .min_by_key(|(_, time)| *time)
                     .map(|(key, _)| key.clone())
-                {
-                    cache.remove(&key);
-                }
+            {
+                cache.remove(&key);
             }
         }
         cache.insert(
@@ -470,14 +484,13 @@ impl BilibiliProvider {
         if self.catalog_epoch.load(Ordering::Relaxed) != epoch {
             return;
         }
-        if cache.len() >= 8 {
-            if let Some(key) = cache
+        if cache.len() >= 8
+            && let Some(key) = cache
                 .iter()
                 .min_by_key(|(_, (time, _))| *time)
                 .map(|(key, _)| *key)
-            {
-                cache.remove(&key);
-            }
+        {
+            cache.remove(&key);
         }
         cache.insert(
             (epoch, season.summary.uploader_id, season.summary.id),
@@ -485,6 +498,12 @@ impl BilibiliProvider {
         );
     }
 
+    // Used by the native mobile queue resolver and the provider tests; desktop
+    // callers choose a request priority through `_with_priority`.
+    #[cfg_attr(
+        not(any(target_os = "android", target_os = "ios", target_env = "ohos")),
+        allow(dead_code)
+    )]
     pub async fn video_pagelist(&self, bvid: &str) -> Result<Vec<VideoPart>, ProviderError> {
         self.video_pagelist_with_priority(bvid, RequestPriority::Foreground)
             .await
@@ -525,15 +544,15 @@ impl BilibiliProvider {
             {
                 cache.remove(&key);
             }
-            if cache.len() >= 512 && !cache.contains_key(&key) {
-                if let Some(old) = cache
+            if cache.len() >= 512
+                && !cache.contains_key(&key)
+                && let Some(old) = cache
                     .iter()
                     .filter_map(|(key, cell)| cell.get().map(|(time, _)| (key, time)))
                     .min_by_key(|(_, time)| *time)
                     .map(|(key, _)| key.clone())
-                {
-                    cache.remove(&old);
-                }
+            {
+                cache.remove(&old);
             }
             cache.entry(key.clone()).or_default().clone()
         };
@@ -635,12 +654,11 @@ impl BilibiliProvider {
 
     pub async fn season(&self, mid: i64, id: i64, refresh: bool) -> Result<Season, ProviderError> {
         let epoch = self.catalog_epoch.load(Ordering::Relaxed);
-        if !refresh {
-            if let Some((time, season)) = self.seasons.read().await.get(&(epoch, mid, id)) {
-                if time.elapsed() < CATALOG_TTL {
-                    return Ok(season.clone());
-                }
-            }
+        if !refresh
+            && let Some((time, season)) = self.seasons.read().await.get(&(epoch, mid, id))
+            && time.elapsed() < CATALOG_TTL
+        {
+            return Ok(season.clone());
         }
         let page_url = |page| self.season_page_url(mid, id, page, "100");
         let first: Value = self.get_data(page_url(1)).await?;
@@ -677,16 +695,16 @@ impl BilibiliProvider {
         }
         let raw = &seed_detail["ugc_season"];
         let matching = number(raw, "id") == id;
-        if matching && let Some(season) = complete_season(raw, &summary, &seed) {
-            if season.tracks.len() as u64 == total
-                && archives.iter().all(|archive| {
-                    let bvid = text(archive, "bvid");
-                    season.tracks.iter().any(|video| video.bvid == bvid)
-                })
-            {
-                self.remember_season(epoch, season.clone()).await;
-                return Ok(season);
-            }
+        if matching
+            && let Some(season) = complete_season(raw, &summary, &seed)
+            && season.tracks.len() as u64 == total
+            && archives.iter().all(|archive| {
+                let bvid = text(archive, "bvid");
+                season.tracks.iter().any(|video| video.bvid == bvid)
+            })
+        {
+            self.remember_season(epoch, season.clone()).await;
+            return Ok(season);
         }
         for page in 2..=(total.div_ceil(100) as u32) {
             let data: Value = self.get_data(page_url(page)).await?;
@@ -707,7 +725,12 @@ impl BilibiliProvider {
         Ok(season)
     }
 
-    async fn player_metadata(&self, bvid: &str, cid: i64) -> Result<Arc<Value>, ProviderError> {
+    async fn player_metadata(
+        &self,
+        bvid: &str,
+        cid: i64,
+        priority: RequestPriority,
+    ) -> Result<Arc<Value>, ProviderError> {
         let epoch = self.catalog_epoch.load(Ordering::Relaxed);
         let key = (epoch, bvid.to_owned(), cid);
         let entry = {
@@ -739,7 +762,7 @@ impl BilibiliProvider {
                 url.query_pairs_mut()
                     .append_pair("bvid", bvid)
                     .append_pair("cid", &cid.to_string());
-                let data: Value = self.get_data(url).await?;
+                let data: Value = self.get_data_with_priority(url, priority).await?;
                 self.check_request_epoch(epoch)?;
                 if !data.is_object() {
                     return Err(ProviderError::UnexpectedResponse);
@@ -769,26 +792,31 @@ impl BilibiliProvider {
         bvid: &str,
         cid: i64,
     ) -> Result<Vec<VideoChapter>, ProviderError> {
-        parse_video_chapters(self.player_metadata(bvid, cid).await?.as_ref())
+        parse_video_chapters(
+            self.player_metadata(bvid, cid, RequestPriority::Foreground)
+                .await?
+                .as_ref(),
+        )
     }
     pub async fn subtitles(
         &self,
         bvid: &str,
         cid: i64,
+        priority: RequestPriority,
     ) -> Result<Vec<SubtitleChoice>, ProviderError> {
-        let data = self.player_metadata(bvid, cid).await?;
+        let data = self.player_metadata(bvid, cid, priority).await?;
         Ok(data["subtitle"]["subtitles"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|s| {
-                let language = text(s, "lan");
-                SubtitleChoice {
-                    language_key: subtitle_language_key(&language),
+            .filter_map(|s| {
+                let language = s["lan"].as_str().filter(|language| !language.is_empty())?;
+                Some(SubtitleChoice {
+                    language_key: subtitle_language_key(language),
                     ai: language.starts_with("ai-"),
                     label: text(s, "lan_doc"),
-                    language,
-                }
+                    language: language.to_owned(),
+                })
             })
             .collect())
     }
@@ -797,8 +825,9 @@ impl BilibiliProvider {
         bvid: &str,
         cid: i64,
         language: &str,
+        priority: RequestPriority,
     ) -> Result<Vec<SubtitleLine>, ProviderError> {
-        let data = self.player_metadata(bvid, cid).await?;
+        let data = self.player_metadata(bvid, cid, priority).await?;
         let entry = data["subtitle"]["subtitles"]
             .as_array()
             .into_iter()
@@ -809,19 +838,6 @@ impl BilibiliProvider {
                 message: "当前字幕不可用，请刷新字幕列表".into(),
             })?;
         self.subtitle_entry_lines(entry).await
-    }
-    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
-    pub async fn preferred_subtitle_lines(
-        &self,
-        bvid: &str,
-        cid: i64,
-        language: Option<&str>,
-    ) -> Result<Vec<SubtitleLine>, ProviderError> {
-        let data = self.player_metadata(bvid, cid).await?;
-        match preferred_subtitle_entry(&data, language) {
-            Some(entry) => self.subtitle_entry_lines(entry).await,
-            None => Ok(vec![]),
-        }
     }
     async fn subtitle_entry_lines(
         &self,
@@ -891,7 +907,11 @@ impl BilibiliProvider {
             .collect();
         video.sort_by_key(|s| s.id);
         video.dedup_by_key(|s| s.id);
-        Ok(MediaOptions { audio, video })
+        Ok(MediaOptions {
+            audio,
+            video,
+            progressive_mp4: dash.progressive_mp4.is_some(),
+        })
     }
 }
 
@@ -1129,7 +1149,7 @@ mod chapter_tests {
         }
         let (chapters, subtitles) = tokio::try_join!(
             provider.video_chapters(bvid, 11),
-            provider.subtitles(bvid, 11)
+            provider.subtitles(bvid, 11, RequestPriority::Foreground)
         )
         .unwrap();
         assert_eq!(chapters[0].title, "第一段");
@@ -1149,38 +1169,11 @@ mod chapter_tests {
 mod subtitle_regression_tests {
     use super::*;
     #[test]
-    fn background_default_matches_foreground_selection_policy() {
-        let choices = |entries| serde_json::json!({"subtitle": {"subtitles": entries}});
-        let both = choices(serde_json::json!([
-            {"lan":"zh-CN"}, {"lan":"ai-zh"}, {"lan":"en-US"}, {"lan":"ai-en-GB"}
-        ]));
-        let manual = choices(serde_json::json!([{"lan":""},{"lan":"en-US"}]));
-        assert_eq!(
-            preferred_subtitle_entry(&both, None).unwrap()["lan"],
-            "ai-zh"
-        );
-        assert_eq!(
-            preferred_subtitle_entry(&manual, None).unwrap()["lan"],
-            "en-US"
-        );
-        assert_eq!(
-            preferred_subtitle_entry(&both, Some("ai-en")).unwrap()["lan"],
-            "ai-en-GB"
-        );
-        assert_eq!(
-            preferred_subtitle_entry(&both, Some("en-AU")).unwrap()["lan"],
-            "en-US"
-        );
-        assert_eq!(
-            preferred_subtitle_entry(&both, Some("ai-ja")).unwrap()["lan"],
-            "ai-zh"
-        );
-        assert!(
-            preferred_subtitle_entry(&choices(serde_json::json!([{"lan":null}])), None).is_none()
-        );
+    fn normalizes_subtitle_language_tags() {
         assert_eq!(subtitle_language_key("ai-cmn-Hans"), "zh");
         assert_eq!(subtitle_language_key("AI-jpn"), "ja");
     }
+
     #[test]
     fn subtitles_keep_late_cues_in_multi_day_recordings() {
         let body: Vec<Value> = (0..40_001).rev().map(|i| serde_json::json!({
@@ -1201,5 +1194,53 @@ mod subtitle_regression_tests {
         ]}));
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "第一句");
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn description(desc: Value, desc_v2: Value) -> VideoDescription {
+        let detail: DetailData = serde_json::from_value(json!({
+            "bvid": "BV1EAHyeKEkG", "aid": 31, "title": "制作笔记", "pic": "",
+            "owner": {"name": "示例 UP 主", "mid": 42}, "pubdate": 1700000000,
+            "desc": desc, "desc_v2": desc_v2
+        }))
+        .unwrap();
+        detail.into()
+    }
+
+    #[test]
+    fn video_description_preserves_plain_text_and_metadata() {
+        let result = description(
+            json!("  第一行\n第二行 "),
+            json!([{"raw_text": "备用简介"}]),
+        );
+        assert_eq!(
+            result,
+            VideoDescription {
+                bvid: "BV1EAHyeKEkG".into(),
+                title: "制作笔记".into(),
+                uploader_name: "示例 UP 主".into(),
+                published_at: Some(1700000000),
+                description: Some("第一行\n第二行".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn video_description_joins_fragments_and_ignores_placeholders() {
+        let fragments = json!([{"raw_text": "  歌词："}, {"raw_text": "示例 UP 主"}, {"raw_text": "\n感谢收听 "}, {}]);
+        assert_eq!(
+            description(json!(" - "), fragments).description.as_deref(),
+            Some("歌词：示例 UP 主\n感谢收听")
+        );
+        assert_eq!(
+            description(Value::Null, json!([{"raw_text": " - "}])).description,
+            None
+        );
+        assert_eq!(description(json!("  "), Value::Null).description, None);
     }
 }

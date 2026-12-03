@@ -6,7 +6,9 @@
 //! credentials. The handle is opened once by Tauri and every write is guarded
 //! by the source's random `credential_token` plus a per-row revision.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+use serde::Deserialize;
+use serde::Serialize;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -14,11 +16,13 @@ pub const VERSION: i64 = 2;
 
 /// A refresh that never reached a terminal state (crash, force quit) stops
 /// blocking new refreshes after this window.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 const REFRESH_LEASE_MS: i64 = 5 * 60 * 1000;
 
 /// Cross-day reuse keeps at most this many bindings per source. One daily list
 /// holds a few dozen songs and the retained snapshots cover a week, so the cap
 /// only matters for a source that has been in use for a long time.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 const MATCH_CACHE_LIMIT: i64 = 2000;
 
 const SOURCE_COLUMNS: &str = "id, provider, provider_uid, nickname, name, name_custom, sort_order, revision, credential_token, terms_accepted_at, last_refresh_at, last_refresh_state, last_error_code, last_error_at, retry_at, created_at, updated_at";
@@ -55,9 +59,13 @@ pub enum RecommendationStoreError {
     Busy,
     NotFound,
     DuplicateSource,
+    #[cfg(any(not(feature = "external-desktop-plugins"), test))]
     SourceChanged,
+    #[cfg(any(not(feature = "external-desktop-plugins"), test))]
     BindingStale,
+    #[cfg(any(not(feature = "external-desktop-plugins"), test))]
     ManualBindingProtected,
+    #[cfg(any(not(feature = "external-desktop-plugins"), test))]
     InvalidState,
 }
 
@@ -68,9 +76,13 @@ impl std::fmt::Display for RecommendationStoreError {
             Self::Busy => formatter.write_str("推荐数据库正忙"),
             Self::NotFound => formatter.write_str("推荐数据不存在"),
             Self::DuplicateSource => formatter.write_str("该网易云账号已经添加"),
+            #[cfg(any(not(feature = "external-desktop-plugins"), test))]
             Self::SourceChanged => formatter.write_str("推荐源已变更，请重试"),
+            #[cfg(any(not(feature = "external-desktop-plugins"), test))]
             Self::BindingStale => formatter.write_str("推荐匹配已变更，请重试"),
+            #[cfg(any(not(feature = "external-desktop-plugins"), test))]
             Self::ManualBindingProtected => formatter.write_str("自动匹配不会覆盖手动选择"),
+            #[cfg(any(not(feature = "external-desktop-plugins"), test))]
             Self::InvalidState => formatter.write_str("推荐状态无效"),
         }
     }
@@ -172,6 +184,7 @@ pub struct NewSource<'a> {
     pub now: i64,
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewRecommendationSong {
@@ -187,6 +200,7 @@ pub struct NewRecommendationSong {
     pub cover_url: Option<String>,
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[derive(Debug, Clone)]
 pub struct RecommendationBinding {
     pub track_id: String,
@@ -195,12 +209,14 @@ pub struct RecommendationBinding {
     pub track: serde_json::Value,
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindMode {
     Automatic,
     Manual,
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 impl BindMode {
     fn as_str(self) -> &'static str {
         match self {
@@ -359,16 +375,29 @@ pub fn insert_source(
 /// Re-login updates credentials without changing the source identity or its
 /// row revision guard. A custom name is preserved; a default name follows the
 /// new nickname.
+pub struct CredentialUpdate<'a> {
+    pub id: &'a str,
+    pub nickname: &'a str,
+    pub default_name: &'a str,
+    pub cookie: &'a str,
+    pub csrf: &'a str,
+    pub credential_token: &'a str,
+    pub now: i64,
+}
+
 pub fn update_credentials(
     connection: &Connection,
-    id: &str,
-    nickname: &str,
-    default_name: &str,
-    cookie: &str,
-    csrf: &str,
-    credential_token: &str,
-    now: i64,
+    update: CredentialUpdate<'_>,
 ) -> Result<RecommendationSourceRecord, RecommendationStoreError> {
+    let CredentialUpdate {
+        id,
+        nickname,
+        default_name,
+        cookie,
+        csrf,
+        credential_token,
+        now,
+    } = update;
     let changed = connection.execute(
         "UPDATE recommendation_sources SET nickname=?1,
            name=CASE WHEN name_custom=0 THEN ?2 ELSE name END,
@@ -392,6 +421,7 @@ pub fn update_credentials(
     get_source(connection, id)?.ok_or(RecommendationStoreError::NotFound)
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 pub fn rename_source(
     connection: &Connection,
     id: &str,
@@ -410,6 +440,7 @@ pub fn rename_source(
     get_source(connection, id)?.ok_or(RecommendationStoreError::NotFound)
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 pub fn remove_source(
     connection: &Connection,
     id: &str,
@@ -429,6 +460,7 @@ pub fn remove_source(
     Ok(())
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 pub fn set_refresh_state(
     connection: &Connection,
     id: &str,
@@ -462,6 +494,7 @@ pub fn set_refresh_state(
 /// from the earlier one. The claim is token-guarded and released by every
 /// terminal `set_refresh_state` call, or by `REFRESH_LEASE_MS` when a previous
 /// attempt died without one.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 pub fn begin_refresh(
     connection: &Connection,
     id: &str,
@@ -515,6 +548,7 @@ pub fn snapshot(
 /// Replace one day while retaining every existing binding. Songs that vanished
 /// from a successful response are removed; a song that remains keeps its match
 /// state even when it moves to a new position.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 pub fn upsert_day(
     connection: &mut Connection,
     source_id: &str,
@@ -601,6 +635,7 @@ pub fn upsert_day(
 /// a returning song does not search Bilibili again. Only rows the user has
 /// never touched are seeded; a surviving row keeps its own binding, and a row
 /// the user reset keeps its reset.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn seed_cached_matches(
     connection: &Connection,
     source_id: &str,
@@ -625,6 +660,7 @@ fn seed_cached_matches(
 /// Every song in a written day refreshes the cached timestamp, so the size cap
 /// evicts the songs that left the list instead of the ones still in use. The
 /// song row keeps the timestamp it was seeded with; only the cache entry moves.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn touch_cached_matches(
     connection: &Connection,
     source_id: &str,
@@ -644,6 +680,7 @@ fn touch_cached_matches(
 
 /// Drops cached bindings whose song no longer appears in any retained day, so
 /// a list change clears the corresponding cache, and enforces the size cap.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn prune_match_cache(connection: &Connection, source_id: &str) -> rusqlite::Result<usize> {
     let orphaned = connection.execute(
         "DELETE FROM recommendation_matches
@@ -663,17 +700,33 @@ fn prune_match_cache(connection: &Connection, source_id: &str) -> rusqlite::Resu
     Ok(orphaned + excess)
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+pub struct BindRequest<'a> {
+    pub source_id: &'a str,
+    pub day: &'a str,
+    pub netease_song_id: &'a str,
+    pub binding: &'a RecommendationBinding,
+    pub mode: BindMode,
+    pub expected_entry_revision: i64,
+    pub expected_token: &'a str,
+    pub now: i64,
+}
+
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 pub fn bind(
     connection: &mut Connection,
-    source_id: &str,
-    day: &str,
-    netease_song_id: &str,
-    binding: &RecommendationBinding,
-    mode: BindMode,
-    expected_entry_revision: i64,
-    expected_token: &str,
-    now: i64,
+    request: BindRequest<'_>,
 ) -> Result<RecommendationSongRecord, RecommendationStoreError> {
+    let BindRequest {
+        source_id,
+        day,
+        netease_song_id,
+        binding,
+        mode,
+        expected_entry_revision,
+        expected_token,
+        now,
+    } = request;
     let transaction =
         rusqlite::Transaction::new_unchecked(&*connection, TransactionBehavior::Immediate)?;
     check_token(&transaction, source_id, expected_token)?;
@@ -734,6 +787,7 @@ pub fn bind(
 
 /// Keeps the cross-day binding. A manual choice is cached too, so a later day
 /// starts from the user's pick instead of asking the automatic lane again.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn remember_binding(
     connection: &Connection,
     source_id: &str,
@@ -764,17 +818,33 @@ fn remember_binding(
     )
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
+pub struct MatchFailedRequest<'a> {
+    pub source_id: &'a str,
+    pub day: &'a str,
+    pub netease_song_id: &'a str,
+    pub state: &'a str,
+    pub error_code: Option<&'a str>,
+    pub retry_at: Option<i64>,
+    pub expected_entry_revision: i64,
+    pub expected_token: &'a str,
+}
+
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 pub fn mark_match_failed(
     connection: &mut Connection,
-    source_id: &str,
-    day: &str,
-    netease_song_id: &str,
-    state: &str,
-    error_code: Option<&str>,
-    retry_at: Option<i64>,
-    expected_entry_revision: i64,
-    expected_token: &str,
+    request: MatchFailedRequest<'_>,
 ) -> Result<RecommendationSongRecord, RecommendationStoreError> {
+    let MatchFailedRequest {
+        source_id,
+        day,
+        netease_song_id,
+        state,
+        error_code,
+        retry_at,
+        expected_entry_revision,
+        expected_token,
+    } = request;
     if !matches!(state, "missing" | "failed") {
         return Err(RecommendationStoreError::InvalidState);
     }
@@ -825,6 +895,7 @@ pub fn mark_match_failed(
 /// same transaction: "重新匹配全部" means the next pass must search again, and a
 /// later refresh must not seed the same bindings straight back. A manual pick
 /// keeps its cache, because the same rule protects it on the next day.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 pub fn reset_matches(
     connection: &Connection,
     source_id: &str,
@@ -859,6 +930,7 @@ pub fn reset_matches(
 /// clock or on a particular day string being supplied. The day delete and the
 /// cache prune commit together, so a concurrent refresh never sees days
 /// removed while their cached bindings are still present.
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 pub fn prune_fetched_before(
     connection: &Connection,
     source_id: &str,
@@ -875,6 +947,7 @@ pub fn prune_fetched_before(
     Ok(deleted)
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 pub fn clear_all(connection: &Connection) -> rusqlite::Result<usize> {
     connection.execute("DELETE FROM recommendation_sources", [])
 }
@@ -928,6 +1001,7 @@ fn song_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecommendationSong
     })
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 pub(crate) fn get_song(
     connection: &Connection,
     source_id: &str,
@@ -946,6 +1020,7 @@ pub(crate) fn get_song(
         .optional()
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn check_token(
     connection: &Connection,
     source_id: &str,
@@ -965,6 +1040,7 @@ fn check_token(
     }
 }
 
+#[cfg(any(not(feature = "external-desktop-plugins"), test))]
 fn source_change_error(
     connection: &Connection,
     id: &str,
@@ -1117,14 +1193,16 @@ mod tests {
 
         let bound = bind(
             &mut connection,
-            "s1",
-            "2026-11-24",
-            "a",
-            &binding("BV1"),
-            BindMode::Automatic,
-            0,
-            "token",
-            110,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-24",
+                netease_song_id: "a",
+                binding: &binding("BV1"),
+                mode: BindMode::Automatic,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 110,
+            },
         )
         .unwrap();
         assert_eq!(bound.match_state, "matched");
@@ -1216,14 +1294,16 @@ mod tests {
         .unwrap();
         let manual = bind(
             &mut connection,
-            "s1",
-            "2026-11-24",
-            "a",
-            &binding("BV1"),
-            BindMode::Manual,
-            0,
-            "token",
-            110,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-24",
+                netease_song_id: "a",
+                binding: &binding("BV1"),
+                mode: BindMode::Manual,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 110,
+            },
         )
         .unwrap();
         assert_eq!(manual.match_mode.as_deref(), Some("manual"));
@@ -1231,56 +1311,64 @@ mod tests {
         assert!(matches!(
             bind(
                 &mut connection,
-                "s1",
-                "2026-11-24",
-                "a",
-                &binding("BV2"),
-                BindMode::Automatic,
-                1,
-                "token",
-                120,
+                BindRequest {
+                    source_id: "s1",
+                    day: "2026-11-24",
+                    netease_song_id: "a",
+                    binding: &binding("BV2"),
+                    mode: BindMode::Automatic,
+                    expected_entry_revision: 1,
+                    expected_token: "token",
+                    now: 120,
+                },
             ),
             Err(RecommendationStoreError::ManualBindingProtected)
         ));
         assert!(matches!(
             bind(
                 &mut connection,
-                "s1",
-                "2026-11-24",
-                "a",
-                &binding("BV2"),
-                BindMode::Automatic,
-                0,
-                "token",
-                120,
+                BindRequest {
+                    source_id: "s1",
+                    day: "2026-11-24",
+                    netease_song_id: "a",
+                    binding: &binding("BV2"),
+                    mode: BindMode::Automatic,
+                    expected_entry_revision: 0,
+                    expected_token: "token",
+                    now: 120,
+                },
             ),
             Err(RecommendationStoreError::BindingStale)
         ));
         assert!(matches!(
             bind(
                 &mut connection,
-                "s1",
-                "2026-11-24",
-                "a",
-                &binding("BV2"),
-                BindMode::Manual,
-                1,
-                "other-token",
-                120,
+                BindRequest {
+                    source_id: "s1",
+                    day: "2026-11-24",
+                    netease_song_id: "a",
+                    binding: &binding("BV2"),
+                    mode: BindMode::Manual,
+                    expected_entry_revision: 1,
+                    expected_token: "other-token",
+                    now: 120,
+                },
             ),
             Err(RecommendationStoreError::SourceChanged)
         ));
 
         bind(
             &mut connection,
-            "s1",
-            "2026-11-24",
-            "b",
-            &binding("BV3"),
-            BindMode::Automatic,
-            0,
-            "token",
-            130,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-24",
+                netease_song_id: "b",
+                binding: &binding("BV3"),
+                mode: BindMode::Automatic,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 130,
+            },
         )
         .unwrap();
         let reset = reset_matches(&connection, "s1", "2026-11-24", "token").unwrap();
@@ -1319,27 +1407,31 @@ mod tests {
         assert!(matches!(
             mark_match_failed(
                 &mut connection,
-                "s1",
-                "2026-11-24",
-                "a",
-                "missing",
-                Some("no_match"),
-                Some(500),
-                1,
-                "token",
+                MatchFailedRequest {
+                    source_id: "s1",
+                    day: "2026-11-24",
+                    netease_song_id: "a",
+                    state: "missing",
+                    error_code: Some("no_match"),
+                    retry_at: Some(500),
+                    expected_entry_revision: 1,
+                    expected_token: "token",
+                },
             ),
             Err(RecommendationStoreError::BindingStale)
         ));
         let failed = mark_match_failed(
             &mut connection,
-            "s1",
-            "2026-11-24",
-            "a",
-            "missing",
-            Some("no_match"),
-            Some(500),
-            0,
-            "token",
+            MatchFailedRequest {
+                source_id: "s1",
+                day: "2026-11-24",
+                netease_song_id: "a",
+                state: "missing",
+                error_code: Some("no_match"),
+                retry_at: Some(500),
+                expected_entry_revision: 0,
+                expected_token: "token",
+            },
         )
         .unwrap();
         assert_eq!(failed.match_state, "missing");
@@ -1397,14 +1489,16 @@ mod tests {
         )
         .unwrap();
         update_credentials(
-            &mut connection,
-            "s1",
-            "小明",
-            "网易云音乐 · 小明",
-            "MUSIC_U=new",
-            "csrf",
-            "new-token",
-            150,
+            &connection,
+            CredentialUpdate {
+                id: "s1",
+                nickname: "小明",
+                default_name: "网易云音乐 · 小明",
+                cookie: "MUSIC_U=new",
+                csrf: "csrf",
+                credential_token: "new-token",
+                now: 150,
+            },
         )
         .unwrap();
 
@@ -1519,14 +1613,16 @@ mod tests {
         .unwrap();
         bind(
             &mut connection,
-            "s1",
-            "2026-11-23",
-            "a",
-            &binding("BV1"),
-            BindMode::Automatic,
-            0,
-            "token",
-            110,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-23",
+                netease_song_id: "a",
+                binding: &binding("BV1"),
+                mode: BindMode::Automatic,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 110,
+            },
         )
         .unwrap();
 
@@ -1578,14 +1674,16 @@ mod tests {
         .unwrap();
         bind(
             &mut connection,
-            "s1",
-            "2026-11-23",
-            "a",
-            &binding("BV9"),
-            BindMode::Manual,
-            0,
-            "token",
-            110,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-23",
+                netease_song_id: "a",
+                binding: &binding("BV9"),
+                mode: BindMode::Manual,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 110,
+            },
         )
         .unwrap();
 
@@ -1603,14 +1701,16 @@ mod tests {
         assert!(matches!(
             bind(
                 &mut connection,
-                "s1",
-                "2026-11-24",
-                "a",
-                &binding("BV2"),
-                BindMode::Automatic,
-                0,
-                "token",
-                130,
+                BindRequest {
+                    source_id: "s1",
+                    day: "2026-11-24",
+                    netease_song_id: "a",
+                    binding: &binding("BV2"),
+                    mode: BindMode::Automatic,
+                    expected_entry_revision: 0,
+                    expected_token: "token",
+                    now: 130,
+                },
             ),
             Err(RecommendationStoreError::ManualBindingProtected)
         ));
@@ -1631,14 +1731,16 @@ mod tests {
         .unwrap();
         bind(
             &mut connection,
-            "s1",
-            "2026-11-23",
-            "a",
-            &binding("BV1"),
-            BindMode::Automatic,
-            0,
-            "token",
-            110,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-23",
+                netease_song_id: "a",
+                binding: &binding("BV1"),
+                mode: BindMode::Automatic,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 110,
+            },
         )
         .unwrap();
         assert_eq!(
@@ -1674,26 +1776,30 @@ mod tests {
         .unwrap();
         bind(
             &mut connection,
-            "s1",
-            "2026-11-23",
-            "a",
-            &binding("BV1"),
-            BindMode::Automatic,
-            0,
-            "token",
-            110,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-23",
+                netease_song_id: "a",
+                binding: &binding("BV1"),
+                mode: BindMode::Automatic,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 110,
+            },
         )
         .unwrap();
         bind(
             &mut connection,
-            "s1",
-            "2026-11-23",
-            "m",
-            &binding("BV2"),
-            BindMode::Manual,
-            0,
-            "token",
-            111,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-23",
+                netease_song_id: "m",
+                binding: &binding("BV2"),
+                mode: BindMode::Manual,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 111,
+            },
         )
         .unwrap();
 
@@ -1751,14 +1857,16 @@ mod tests {
         .unwrap();
         bind(
             &mut connection,
-            "s1",
-            "2026-11-23",
-            "a",
-            &binding("BV1"),
-            BindMode::Automatic,
-            0,
-            "token",
-            110,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-23",
+                netease_song_id: "a",
+                binding: &binding("BV1"),
+                mode: BindMode::Automatic,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 110,
+            },
         )
         .unwrap();
         // The provider replaces the list: the vanished song loses its cache.
@@ -1800,14 +1908,16 @@ mod tests {
         .unwrap();
         bind(
             &mut connection,
-            "s1",
-            "2026-11-23",
-            "a",
-            &binding("BV1"),
-            BindMode::Automatic,
-            0,
-            "token",
-            110,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-23",
+                netease_song_id: "a",
+                binding: &binding("BV1"),
+                mode: BindMode::Automatic,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 110,
+            },
         )
         .unwrap();
         assert_eq!(cached_binding_count(&connection), 1);
@@ -1883,14 +1993,16 @@ mod tests {
         .unwrap();
         bind(
             &mut connection,
-            "s1",
-            "2026-11-23",
-            "a",
-            &binding("BV1"),
-            BindMode::Automatic,
-            0,
-            "token",
-            110,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-23",
+                netease_song_id: "a",
+                binding: &binding("BV1"),
+                mode: BindMode::Automatic,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 110,
+            },
         )
         .unwrap();
         // The same song is still recommended the next day.
@@ -1941,14 +2053,16 @@ mod tests {
         // 「keep」 was matched first, long before every other binding.
         bind(
             &mut connection,
-            "s1",
-            "2026-11-23",
-            "keep",
-            &binding("BVkeep"),
-            BindMode::Automatic,
-            0,
-            "token",
-            1,
+            BindRequest {
+                source_id: "s1",
+                day: "2026-11-23",
+                netease_song_id: "keep",
+                binding: &binding("BVkeep"),
+                mode: BindMode::Automatic,
+                expected_entry_revision: 0,
+                expected_token: "token",
+                now: 1,
+            },
         )
         .unwrap();
 

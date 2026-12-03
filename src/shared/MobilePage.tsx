@@ -1,13 +1,14 @@
-import { useLayoutEffect, useRef, type ReactNode } from 'react'
-import { createPortal, flushSync } from 'react-dom'
-import { ChevronLeft } from 'lucide-react'
+import {useLayoutEffect, useRef, useState, type ReactNode} from 'react'
+import {createPortal, flushSync} from 'react-dom'
+import {ChevronLeft} from './icons'
 
-import { lockAppForPortal } from './overlayStack'
-import { useOverlayDismiss } from './useOverlayDismiss'
-import { animatePage, stopPageMotion } from './pageMotion'
-import { slideNavigation, type SlideTiming } from './slideNavigation'
-import { edgeBackTiming } from './gestureRelease'
-import { holdListUpdates } from './navigationListMotion'
+import {lockAppForPortal} from './overlayStack'
+import {useOverlayDismiss} from './useOverlayDismiss'
+import {animatePage, stopPageMotion} from './pageMotion'
+import {slideNavigation, type SlideTiming} from './slideNavigation'
+import {edgeBackTiming} from './gestureRelease'
+import {ListActivity} from './useListMotion'
+import {holdListUpdates} from './navigationListMotion'
 
 const pages: HTMLElement[] = []
 function updatePageStack() {
@@ -18,9 +19,8 @@ function updatePageStack() {
 
 // A navigation page, with its own scroll view and fixed layout.
 // Keeping the previous page mounted preserves drafts and the search position.
-export function MobilePage({ title, onBack, actions, children, scrollContent = true, className = '' }: {
-  title: string; onBack: () => void; actions?: ReactNode; children?: ReactNode; scrollContent?: boolean; className?: string
-}) {
+export function MobilePage({title, onBack, actions, children, scrollContent = true, className = ''}: {title: string; onBack: () => void; actions?: ReactNode; children?: ReactNode; scrollContent?: boolean; className?: string}) {
+  const [closing, setClosing] = useState(false)
   const layer = useRef<HTMLElement>(null)
   const back = useRef(onBack)
   back.current = onBack
@@ -33,6 +33,7 @@ export function MobilePage({ title, onBack, actions, children, scrollContent = t
     stopPageMotion(page)
     page.setAttribute('data-page-closing', '')
     updatePageStack()
+    flushSync(() => setClosing(true))
     const releaseLists = holdListUpdates()
     const exitDistance = Math.max(page.clientWidth, window.innerWidth - page.getBoundingClientRect().left)
     const animation = slideNavigation(page, position, exitDistance, timing ?? edgeBackTiming(exitDistance, exitDistance), () => flushSync(() => back.current()))
@@ -44,22 +45,39 @@ export function MobilePage({ title, onBack, actions, children, scrollContent = t
     const previous = document.activeElement as HTMLElement | null
     const page = layer.current!
     const unlock = lockAppForPortal()
-    pages.push(page); updatePageStack()
+    pages.push(page)
+    updatePageStack()
     animatePage(page, 'forward', true)
     const backButton = page.querySelector<HTMLElement>('header button')
-    backButton?.focus({ preventScroll: true })
+    backButton?.focus({preventScroll: true})
     return () => {
       stopPageMotion(page)
       unlock()
       const index = pages.indexOf(page)
       if (index >= 0) pages.splice(index, 1)
       updatePageStack()
-      if (previous?.isConnected && !previous.closest('[inert]')) previous.focus({ preventScroll: true })
+      if (previous?.isConnected && !previous.closest('[inert]')) previous.focus({preventScroll: true})
     }
   }, [])
-  const header = <header className="mobile-page-header"><button type="button" aria-label="返回" onClick={() => close()}><ChevronLeft size={24}/></button><h2>{title}</h2><div>{actions}</div></header>
-  return createPortal(<><div className="mobile-page-scrim" aria-hidden="true" onClick={() => close()} /><section ref={layer} className={`mobile-page ${className}`} data-mobile-page data-edge-back role="dialog" aria-modal="true" aria-label={title}>
-    {header}
-    <div className={scrollContent ? "mobile-page-content" : "mobile-page-content mobile-page-content-expanded"}>{children}</div>
-  </section></>, document.body)
+  const header = (
+    <header className="mobile-page-header">
+      <button type="button" aria-label="返回" onClick={() => close()}>
+        <ChevronLeft size={24} />
+      </button>
+      <h2>{title}</h2>
+      <div>{actions}</div>
+    </header>
+  )
+  return createPortal(
+    <>
+      <div className="mobile-page-scrim" aria-hidden="true" onClick={() => close()} />
+      <section ref={layer} className={`mobile-page ${className}`} data-mobile-page data-edge-back role="dialog" aria-modal="true" aria-label={title}>
+        {header}
+        <div className={scrollContent ? 'mobile-page-content' : 'mobile-page-content mobile-page-content-expanded'}>
+          <ListActivity.Provider value={!closing}>{children}</ListActivity.Provider>
+        </div>
+      </section>
+    </>,
+    document.body
+  )
 }

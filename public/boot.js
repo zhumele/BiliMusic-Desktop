@@ -1,3 +1,14 @@
+// Keep in sync with src/domain/textScale.ts.
+try {
+  var storedTextScale = localStorage.getItem('bilimusic-text-scale')
+  var textPercent = storedTextScale && storedTextScale.trim() ? Number(storedTextScale) : 100
+  if (!isFinite(textPercent)) textPercent = 100
+  textPercent = Math.min(1000, Math.max(50, Math.round(textPercent)))
+  document.documentElement.style.setProperty('--text-scale', String(textPercent / 100))
+} catch (_) {
+  // The default CSS scale also works when storage is blocked.
+}
+
 // Paint the stored theme before the module loads. Keep this in sync with
 // src/domain/theme.ts: anything that is not light/dark/system is dark, and a
 // `system` preference resolves through the media query when the WebView has one.
@@ -9,7 +20,9 @@ try {
     if (scheme.media !== 'not all') theme = scheme.matches ? 'dark' : 'light'
   }
   document.documentElement.dataset.theme = theme
-} catch (_) {}
+} catch (_) {
+  // Stored theme lookup is best effort: blocked storage or matchMedia must not stop boot.
+}
 
 // 飞牛/fnOS 通过局域网 HTTP 访问时不是安全上下文，crypto.randomUUID 不存在。
 // src/shared/randomUuid.ts 已在应用代码里兜底，这里再补一个全局实现，避免第三方

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -26,6 +27,7 @@ APP = BASE / 'workspace/src-tauri'
 # DevEco scales launcher images above 512 px. Reuse the shared 512 px icon.
 HAP_ICON = ROOT / 'src-tauri/icons/icon.png'
 PINS = json.loads((ROOT / 'platforms/ohos/toolchain-pins.json').read_text())
+DEFAULT_STUDIO = Path('/Applications/DevEco-Studio.app/Contents')
 
 
 def write_text(path, value):
@@ -78,7 +80,7 @@ def patch_sources():
                 path = json.dumps(str(SOURCES / 'ability/crates' / directory))
                 text = re.sub(
                     rf'^{package} = .*$',
-                    lambda m: re.sub(r'git = "[^"]+"(?:, (?:rev|branch|tag) = "[^"]+")?',
+                    lambda m: re.sub(r'(?:git = "[^"]+"(?:, (?:rev|branch|tag) = "[^"]+")?|path = "[^"]+/ability/crates/(?:ability|derive)")',
                                      lambda _: f'path = {path}', m[0]),
                     text, flags=re.M)
             write_text(manifest, text)
@@ -87,6 +89,15 @@ def patch_sources():
     for name in ('wry', 'tao', 'cargo-mobile2'):
         text = re.sub(rf'^{name} = .*$', lambda _: f'{name} = {{ path = {json.dumps(str(SOURCES / name))} }}', text, flags=re.M)
     write_text(manifest, text)
+    # cargo-mobile2 otherwise tries the IDE path first and invokes ohpm by a
+    # relative name on a miss. Use the explicitly selected install instead.
+    ohpm = SOURCES / 'cargo-mobile2/src/open_harmony/ohpm.rs'
+    text = ohpm.read_text().replace(
+        'PathBuf::from("/Applications/DevEco-Studio.app/Contents/tools/ohpm/bin/ohpm")',
+        'PathBuf::from(std::env::var_os("DEVECO_HOME").unwrap_or_else(|| '
+        '"/Applications/DevEco-Studio.app/Contents".into())).join("tools/ohpm/bin/ohpm")',
+    )
+    write_text(ohpm, text)
 
 
 def link(source, dest):
@@ -103,6 +114,8 @@ def overlay():
     # Changes to shared Rust modules are immediately visible, without copying.
     for name in ('src', 'build.rs', 'icons'):
         link(ROOT / 'src-tauri' / name, APP / name)
+    link(ROOT / 'src', APP.parent / 'src')
+    link(ROOT / 'packages/plugin-sdk', APP.parent / 'packages/plugin-sdk')
     link(BASE / 'frontend', APP.parent / 'dist')
     manifest = (ROOT / 'src-tauri/Cargo.toml').read_text()
     # Preserve all common dependencies from the authoritative manifest. Platform
@@ -110,9 +123,14 @@ def overlay():
     common, rest = manifest.split('[target.', 1)
     common = re.sub(r'^tauri-plugin-(dialog|opener) = .*\n', '', common, flags=re.M)
     common = common.replace('features = ["macos-private-api"]', 'features = []')
+    plugins = [re.search(rf'^{name} = .+$', rest, re.M) for name in ('rquickjs', 'image', 'percent-encoding')]
+    if not all(plugins):
+        raise RuntimeError('The shared manifest lacks dependencies of the OHOS plugin host')
     profiles = '[profile.release]' + rest.split('[profile.release]', 1)[1].split('[patch.crates-io]', 1)[0]
-    common += 'napi-ohos = "1.2"\nnapi-derive-ohos = "1.2"\n'
+    common += 'napi-ohos = { version = "1.2", features = ["tokio_rt"] }\nnapi-derive-ohos = "1.2"\n'
     common += f'tauri-plugin-ohos-player = {{ path = {json.dumps(str(ROOT / "native/ohos-player"))} }}\n'
+    common += "\n[target.'cfg(target_env = \"ohos\")'.dependencies]\n" + '\n'.join(dep.group() for dep in plugins) + '\n'
+    common += f'wry = {{ path = {json.dumps(str(SOURCES / "wry"))} }}\n'
     patches = '\n[patch.crates-io]\n'
     for name in ('tauri', 'tauri-build', 'tauri-codegen', 'tauri-macros', 'tauri-utils', 'tauri-runtime', 'tauri-runtime-wry'):
         patches += f'{name} = {{ path = {json.dumps(str(SOURCES / "tauri/crates" / name))} }}\n'
@@ -131,7 +149,11 @@ def overlay():
     write_text(APP / 'tauri.conf.json', json.dumps(config, ensure_ascii=False, indent=2) + '\n')
     capability = json.loads((ROOT / 'src-tauri/capabilities/default.json').read_text())
     capability['permissions'] = [p for p in capability['permissions'] if not p.startswith('dialog:')]
-    capability['permissions'].append('ohos-player:default')
+    capability['permissions'].extend([
+        'ohos-player:default',
+        'ohos-player:allow-export-local-backup-to-directory',
+        'ohos-player:allow-pick-local-backup-from-directory',
+    ])
     (APP / 'capabilities').mkdir(exist_ok=True)
     write_text(APP / 'capabilities/default.json', json.dumps(capability, indent=2) + '\n')
 
@@ -157,13 +179,17 @@ def prepare_hap():
         shutil.copy2(HAP_ICON, media / 'app_icon.png')
     ets = entry / 'src/main/ets/entryability'
     shutil.copy2(ROOT / 'platforms/ohos/EntryAbility.ets', ets / 'EntryAbility.ets')
+    shutil.copy2(ROOT / 'platforms/ohos/PluginPages.ets', ets / 'PluginPages.ets')
+    shutil.copy2(ROOT / 'platforms/ohos/code-linter.json5', project / 'code-linter.json5')
     shutil.copy2(ROOT / 'native/ohos-player/ohos/PlayerPlugin.ets', ets / 'PlayerPlugin.ets')
     (ets / 'NativeQueue.ets').write_text((ROOT / 'native/ohos-player/ohos/NativeQueue.ets').read_text().replace('../../../src/domain/shuffle', './Shuffle'))
     shutil.copy2(ROOT / 'src/domain/shuffle.ts', ets / 'Shuffle.ets')
     shutil.copy2(ROOT / 'native/ohos-player/ohos/ResumePolicy.ets', ets / 'ResumePolicy.ets')
     shutil.copy2(ROOT / 'native/ohos-player/ohos/OutputGain.ets', ets / 'OutputGain.ets')
     shutil.copy2(ROOT / 'native/ohos-player/ohos/Artwork.ets', ets / 'Artwork.ets')
+    shutil.copy2(ROOT / 'native/ohos-player/ohos/LocalBackup.ets', ets / 'LocalBackup.ets')
     shutil.copy2(ROOT / 'native/ohos-player/ohos/WebDAV.ets', ets / 'WebDAV.ets')
+    shutil.copy2(ROOT / 'native/ohos-player/ohos/NeteaseLogin.ets', ets / 'NeteaseLogin.ets')
     native_types = entry / 'src/main/cpp/types/libbilimusic_lib'
     native_types.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / 'platforms/ohos/native.d.ts', native_types / 'Index.d.ts')
@@ -173,17 +199,8 @@ def prepare_hap():
         'libbilimusic_lib.so': 'file:./src/main/cpp/types/libbilimusic_lib',
         '@ohos-rs/ability': 'file:../vendor/ability.har',
     }}, indent=2))
-    # Templates are JSON5, parsed by the Node bundled with DevEco, not by regex.
-    script = """
-const fs=require('fs'); const JSON5=require(process.argv[1]); const root=process.argv[2];
-const edit=(file,fn)=>{const path=root+'/'+file; const value=JSON5.parse(fs.readFileSync(path,'utf8'));fn(value);fs.writeFileSync(path,JSON.stringify(value,null,2)+'\\n')};
-edit('build-profile.json5',v=>{for(const p of v.app.products){delete p.signingConfig;p.compatibleSdkVersion='6.0.0(20)';p.targetSdkVersion='26.0.0';}});
-edit('AppScope/app.json5',v=>{v.app.bundleName='app.bilimusic.harmony';v.app.icon='$media:app_icon';v.app.versionName='0.3.0';v.app.versionCode=30000;});
-edit('entry/src/main/module.json5',v=>{v.module.abilities[0].icon='$media:app_icon';v.module.abilities[0].startWindowIcon='$media:app_icon';v.module.abilities[0].backgroundModes=['audioPlayback'];v.module.requestPermissions=[{name:'ohos.permission.INTERNET'},{name:'ohos.permission.GET_NETWORK_INFO'},{name:'ohos.permission.KEEP_BACKGROUND_RUNNING'}];});
-edit('entry/src/main/resources/base/element/string.json',v=>{for(const s of v.string){if(s.name==='EntryAbility_label'||s.name==='module_desc')s.value='BiliMusic';}});
-"""
     env, _ = sdk_env('aarch64')
-    studio = Path(env.get('DEVECO_HOME', '/Applications/DevEco-Studio.app/Contents'))
+    studio = Path(env['DEVECO_HOME'])
     sdk = Path(env['OHOS_HOME'])
     metadata = json.loads((sdk / 'native/oh-uni-package.json').read_text())
     api = metadata['apiVersion']
@@ -195,23 +212,26 @@ edit('entry/src/main/resources/base/element/string.json',v=>{for(const s of v.st
         raise RuntimeError('Frontend and native bundle versions must match')
     app_version = json.dumps({'version': version, 'code': mobile_version(version)['androidVersionCode'], 'target': target_sdk})
     json5 = studio / 'tools/hvigor/hvigor-ohos-plugin/node_modules/json5'
-    script = script.replace("const root=process.argv[2];", "const root=process.argv[2]; const version=JSON.parse(process.argv[3]);")
-    script = script.replace("delete p.signingConfig;", "if(!v.app.signingConfigs?.some(c=>c.name===p.signingConfig))delete p.signingConfig;")
-    script = script.replace("p.targetSdkVersion='26.0.0'", 'p.targetSdkVersion=version.target')
-    script = script.replace("v.app.versionName='0.3.0';v.app.versionCode=30000;", 'v.app.versionName=version.version;v.app.versionCode=version.code;')
-    run(['node', '-e', script, json5, project, app_version], env=env)
+    run(['node', ROOT / 'scripts/ohos-manifest.mjs', json5, project, app_version], env=env)
 
 
 def sdk_env(target):
     env = os.environ.copy()
-    sdk = Path(env.get('OHOS_HOME', '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony'))
-    studio = Path(env.get('DEVECO_HOME', '/Applications/DevEco-Studio.app/Contents'))
+    studio = Path(env.get('DEVECO_HOME') or DEFAULT_STUDIO).resolve()
+    sdk = Path(env.get('OHOS_HOME') or studio / 'sdk/default/openharmony').resolve()
     if not (sdk / 'native/llvm/bin/clang').exists():
         raise RuntimeError('Set OHOS_HOME to the SDK containing native, ets and toolchains')
-    env.update(OHOS_HOME=str(sdk), OHOS_NDK_HOME=str(sdk), OHOS_NATIVE_HOME=str(sdk / 'native'), DEVECO_SDK_HOME=str(sdk.parent.parent),
-               JAVA_HOME=str(studio / 'jbr/Contents/Home'),
+    env.update(DEVECO_HOME=str(studio), OHOS_HOME=str(sdk), OHOS_NDK_HOME=str(sdk), OHOS_NATIVE_HOME=str(sdk / 'native'),
+               DEVECO_SDK_HOME=env.get('DEVECO_SDK_HOME') or str(sdk.parent.parent),
+               JAVA_HOME=env.get('JAVA_HOME') or str(studio / 'jbr/Contents/Home'),
                VITE_BILIMUSIC_PLATFORM='ohos', CARGO_TARGET_DIR=str(BASE / 'target'))
-    env['PATH'] = os.pathsep.join(str(x) for x in [BASE / 'tools/bin', studio / 'tools/node/bin', studio / 'tools/ohpm/bin', studio / 'tools/hvigor/bin', sdk / 'toolchains']) + os.pathsep + env['PATH']
+    node_bin = studio / 'tools/node/bin'
+    tool_paths = [BASE / 'tools/bin', studio / 'tools/ohpm/bin', studio / 'tools/hvigor/bin', sdk / 'toolchains']
+    # Hvigor bootstraps pnpm with the npm next to the active Node executable.
+    # A CLI kit may carry DevEco's Node binary without its npm installation.
+    if (node_bin / 'node').is_file() and (node_bin / 'npm').is_file():
+        tool_paths.insert(1, node_bin)
+    env['PATH'] = os.pathsep.join(map(str, tool_paths)) + os.pathsep + env['PATH']
     arch = {'aarch64': 'aarch64', 'x86_64': 'x86_64'}[target]
     triple = f'{arch}-unknown-linux-ohos'
     wrappers = BASE / 'compilers'
@@ -221,6 +241,10 @@ def sdk_env(target):
         write_text(wrapper, f'#!/bin/sh\nexec "{sdk}/native/llvm/bin/{compiler}" --target={arch}-linux-ohos --sysroot="{sdk}/native/sysroot" -D__MUSL__ "$@"\n')
         wrapper.chmod(0o755)
     underscore = triple.replace('-', '_')
+    env.setdefault('LIBCLANG_PATH', str(sdk / 'native/llvm/lib'))
+    env.setdefault(f'BINDGEN_EXTRA_CLANG_ARGS_{underscore}', shlex.join([
+        f'--target={arch}-linux-ohos', f'--sysroot={sdk}/native/sysroot', '-D__MUSL__',
+    ]))
     env.update({f'CC_{underscore}': str(wrappers / f'{arch}-clang'), f'CXX_{underscore}': str(wrappers / f'{arch}-clang++'),
                 f'AR_{underscore}': str(sdk / 'native/llvm/bin/llvm-ar'), f'RANLIB_{underscore}': str(sdk / 'native/llvm/bin/llvm-ranlib'),
                 f'CXXSTDLIB_{underscore}': 'c++', f'CARGO_TARGET_{underscore.upper()}_LINKER': str(wrappers / f'{arch}-clang')})
@@ -254,6 +278,11 @@ def mobile_version(version):
     ], cwd=ROOT, text=True))
 
 
+def hap_filename(version, target):
+    architecture = {'aarch64': 'arm64', 'x86_64': 'x86_64'}[target]
+    return f'BiliMusic_{version}_HarmonyOS_NEXT_{architecture}-unsigned.hap'
+
+
 def verify_hap(target):
     abi = {'aarch64': 'arm64-v8a', 'x86_64': 'x86_64'}[target]
     machine = {'aarch64': 183, 'x86_64': 62}[target]
@@ -285,7 +314,7 @@ def verify_hap(target):
                 raise RuntimeError(f'Native bridge export missing: {symbol}')
         if len(package.read('ets/modules.abc')) < 1000:
             raise RuntimeError('ArkTS bytecode is missing')
-    output = BASE / f'BiliMusic_{version}_HarmonyOS_NEXT_{abi}-unsigned.hap'
+    output = BASE / hap_filename(version, target)
     shutil.copy2(hap, output)
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     dirty = bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True).strip())
@@ -321,6 +350,7 @@ def main():
     run(['rustup', 'target', 'add', triple], env=env)
     if args.action == 'tools':
         # Isolated prefix: leaves the installed stable Tauri CLI untouched.
+        env['CARGO_TARGET_DIR'] = str(BASE / 'tools-build')
         run(['cargo', 'install', '--path', SOURCES / 'tauri/crates/tauri-cli', '--root', BASE / 'tools', '--locked', '--no-default-features', '--features', 'native-tls'], env=env)
         run(['cargo', 'install', 'ohrs', '--version', '=1.5.0', '--locked', '--root', BASE / 'tools'], env=env)
     elif args.action == 'check':
@@ -334,7 +364,9 @@ def main():
     elif args.action == 'build':
         prepare_hap()
         run(['npm', 'run', 'build', '--', '--outDir', BASE / 'frontend'], cwd=ROOT, env={**os.environ, 'VITE_BILIMUSIC_PLATFORM': 'ohos'})
-        run(['cargo', 'tauri', 'ohos', 'build', '--ci', '--target', args.target, '--', '--locked'], cwd=APP, env=env)
+        # The pinned Harmony fork and the shared frontend use different Tauri minor versions.
+        run(['cargo', 'tauri', 'ohos', 'build', '--ci', '--ignore-version-mismatches',
+             '--target', args.target, '--', '--locked'], cwd=APP, env=env)
         verify_hap(args.target)
 
 
