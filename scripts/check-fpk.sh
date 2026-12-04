@@ -70,6 +70,13 @@ for icon in "$PKG_DIR/ICON.PNG" "$PKG_DIR/ICON_256.PNG" "$PKG_DIR/app/$uidir/ima
 done
 
 [ -x "$PKG_DIR/cmd/main" ] || fail "cmd/main 不存在或不可执行"
-[ -d "$PKG_DIR/wizard" ] || fail "缺少 wizard/ 目录"
+
+# 反向校验：fpk 里只要带 wizard 文件（哪怕内容是 [] 或空文件），
+# 全新安装走 CLI（fnos-cli / trim-cli app install-fpk）时应用中心
+# install/info 会 10111 nil pointer panic，且「已安装」页图标不渲染。
+# fnpack 并不强制该目录，因此打包前必须确认它不存在。
+if [ -d "$PKG_DIR/wizard" ] && [ -n "$(ls -A "$PKG_DIR/wizard" 2>/dev/null)" ]; then
+  fail "$PKG_DIR/wizard 下存在文件（$(ls -A "$PKG_DIR/wizard" | tr '\n' ' ')）——带 wizard 文件会让 CLI 安装崩溃且图标不渲染，请删除该目录"
+fi
 
 echo "fnpack 校验通过：$appname $version ($platform) 端口 $port"
