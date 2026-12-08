@@ -43,8 +43,8 @@ impl OfflineMedia {
     }
 }
 
-pub(crate) fn schedule(
-    app: &AppHandle,
+pub(crate) fn schedule<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     track_id: String,
     bvid: String,
     cid: i64,

@@ -980,8 +980,8 @@ pub async fn lyrics_restore_selected(
 }
 
 #[tauri::command]
-pub fn lyrics_save(
-    app: tauri::AppHandle,
+pub fn lyrics_save<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     database: State<'_, Database>,
     expected_account_session: String,
     track_id: String,
@@ -1024,8 +1024,8 @@ pub fn lyrics_save(
 }
 
 #[tauri::command]
-pub fn lyrics_save_with_metadata(
-    app: tauri::AppHandle,
+pub fn lyrics_save_with_metadata<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     database: State<'_, Database>,
     expected_account_session: String,
     track_id: String,
@@ -1047,8 +1047,8 @@ pub fn lyrics_save_with_metadata(
 }
 
 #[tauri::command]
-pub fn lyrics_clear(
-    app: tauri::AppHandle,
+pub fn lyrics_clear<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     database: State<'_, Database>,
     expected_account_session: String,
     expected: StoredLyrics,

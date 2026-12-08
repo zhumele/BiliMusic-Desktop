@@ -770,7 +770,11 @@ pub struct Trace {
 }
 
 impl Trace {
-    pub fn for_profile(app: &tauri::AppHandle, profile: String, area: Area) -> Self {
+    pub fn for_profile<R: tauri::Runtime>(
+        app: &tauri::AppHandle<R>,
+        profile: String,
+        area: Area,
+    ) -> Self {
         use tauri::Manager;
         Self::with_journal(
             app.try_state::<Diagnostics>()

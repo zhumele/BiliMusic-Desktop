@@ -49,3 +49,6 @@ __pycache__/
 /fnos/app/web/
 /fnos/app/lib/
 
+
+# 桌面端 cargo check 的独立 target 目录
+/target-check/

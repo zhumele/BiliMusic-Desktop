@@ -324,8 +324,8 @@ pub struct DownloadTrackRequest {
 }
 
 #[tauri::command]
-pub async fn download_track_v2(
-    app: tauri::AppHandle,
+pub async fn download_track_v2<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     database: State<'_, Database>,
     provider: State<'_, BilibiliProvider>,
     request: DownloadTrackRequest,
@@ -344,8 +344,8 @@ pub async fn download_track_v2(
 }
 
 #[tauri::command]
-pub async fn download_run(
-    app: tauri::AppHandle,
+pub async fn download_run<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     database: State<'_, Database>,
     provider: State<'_, BilibiliProvider>,
     active: State<'_, ActiveDownloads>,
@@ -358,8 +358,8 @@ pub async fn download_run(
     run_download(&app, &database, &provider, &active, download_id, request).await
 }
 
-async fn run_download(
-    app: &tauri::AppHandle,
+async fn run_download<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     database: &Database,
     provider: &BilibiliProvider,
     active: &ActiveDownloads,

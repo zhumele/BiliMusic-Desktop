@@ -57,7 +57,10 @@ pub fn playback_position<R: tauri::Runtime>(
     LibraryRepository::playback_position(&connection, &track_id).map_err(CommandError::database)
 }
 
-pub(crate) fn emit_collection_progress(app: &tauri::AppHandle, references: Vec<String>) {
+pub(crate) fn emit_collection_progress<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    references: Vec<String>,
+) {
     use tauri::Emitter;
     for reference in references {
         let _ = app.emit("collection-progress-changed", reference);

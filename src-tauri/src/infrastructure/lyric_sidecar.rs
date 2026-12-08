@@ -55,7 +55,7 @@ fn export_with(
 
 /// Best-effort: the download already succeeded, so a missing lyric, a
 /// read-only folder or an unsupported container only means no .lrc this time.
-pub(crate) async fn export(app: &AppHandle, track_id: &str) {
+pub(crate) async fn export<R: tauri::Runtime>(app: &AppHandle<R>, track_id: &str) {
     #[cfg(any(target_os = "ios", target_env = "ohos"))]
     {
         let _ = (app, track_id);
@@ -78,13 +78,13 @@ pub(crate) async fn export(app: &AppHandle, track_id: &str) {
 }
 
 /// Runs export() off the caller thread; for commands that cannot await.
-pub(crate) fn schedule(app: &AppHandle, track_id: &str) {
+pub(crate) fn schedule<R: tauri::Runtime>(app: &AppHandle<R>, track_id: &str) {
     let app = app.clone();
     let track_id = track_id.to_owned();
     tauri::async_runtime::spawn(async move { export(&app, &track_id).await });
 }
 
-fn lookup(app: &AppHandle, track_id: &str) -> Option<(PathBuf, String)> {
+fn lookup<R: tauri::Runtime>(app: &AppHandle<R>, track_id: &str) -> Option<(PathBuf, String)> {
     let database = app.state::<Database>();
     let connection = database.0.lock().ok()?;
     let audio = DownloadRepository::existing_file(&connection, track_id).ok()??;

@@ -322,8 +322,8 @@ pub struct BatchMatchCommitRequest {
 }
 
 #[tauri::command]
-pub fn batch_match_commit_v2(
-    app: tauri::AppHandle,
+pub fn batch_match_commit_v2<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     database: State<'_, Database>,
     request: BatchMatchCommitRequest,
 ) -> Result<bool, CommandError> {
@@ -376,8 +376,8 @@ pub fn batch_match_commit_v2(
     clippy::too_many_arguments,
     reason = "deprecated flat IPC shim; use batch_match_commit_v2"
 )]
-pub fn batch_match_commit(
-    app: tauri::AppHandle,
+pub fn batch_match_commit<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     database: State<'_, Database>,
     track_id: String,
     expected_session: String,
