@@ -77,7 +77,8 @@ start_process() {
   export XDG_CONFIG_HOME="$DATA_DIR/.config"
 
   cd "$DATA_DIR" || return 1
-  BILIMUSIC_HOST=0.0.0.0 \
+  # 不写死 BILIMUSIC_HOST：交给服务默认的 "::"（Linux bindv6only=0 下同时接受
+  # IPv4/IPv6），纯 IPv4 内核时服务自己回退 0.0.0.0。写死 0.0.0.0 会让 IPv6 访问不通。
   BILIMUSIC_PORT="$PORT" \
   BILIMUSIC_DATA_DIR="$DATA_DIR" \
   BILIMUSIC_WEB_DIR="$WEB_DIR" \

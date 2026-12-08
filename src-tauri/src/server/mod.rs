@@ -50,7 +50,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("创建数据目录 {} 失败: {e}", data_dir.display()))?;
     let web_dir = web_dir();
     eprintln!("[server] web_dir = {}", web_dir.display());
-    let host = std::env::var("BILIMUSIC_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+    let host = std::env::var("BILIMUSIC_HOST").unwrap_or_else(|_| DEFAULT_HOST.into());
     let port: u16 = std::env::var("BILIMUSIC_PORT")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -142,11 +142,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_state(state);
 
     eprintln!("[server] binding listener on {}:{}", host, port);
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
-        .await
-        .map_err(|e| format!("监听 {host}:{port} 失败: {e}"))?;
+    let (listener, bound_host) = bind_listener(&host, port).await?;
     eprintln!(
-        "BiliMusic web server listening on http://{host}:{port} (data: {}, web: {})",
+        "BiliMusic web server listening on http://{bound_host}:{port} (data: {}, web: {})",
         data_dir.display(),
         web_dir.display()
     );
@@ -155,6 +153,37 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     Ok(())
 }
+
+/// 绑定监听端口。
+///
+/// 默认监听 `::`（IPv6 通配）。Linux 默认 `net.ipv6.bindv6only=0`，因此同一个
+/// socket 同时接受 IPv4 与 IPv6 连接，飞牛桌面用 IPv4 访问、手机用 IPv6 访问
+/// 都能进；只监听 `0.0.0.0` 时 IPv6 客户端会直接被拒绝（ENETUNREACH/ECONNREFUSED）。
+///
+/// 内核禁用 IPv6（`ipv6.disable=1` 或没有 `::` 地址）时 `::` 绑定会失败，这里
+/// 回退到 `0.0.0.0`，保证纯 IPv4 环境仍然可用。显式传入 `BILIMUSIC_HOST` 时
+/// 按用户给的值绑定，不做回退。
+async fn bind_listener(
+    host: &str,
+    port: u16,
+) -> Result<(tokio::net::TcpListener, String), Box<dyn std::error::Error>> {
+    match tokio::net::TcpListener::bind((host, port)).await {
+        Ok(listener) => Ok((listener, host.to_string())),
+        Err(error) if host == DEFAULT_HOST => {
+            eprintln!("[server] 监听 {host}:{port} 失败（{error}），回退到 {FALLBACK_HOST}");
+            let listener = tokio::net::TcpListener::bind((FALLBACK_HOST, port))
+                .await
+                .map_err(|e| format!("监听 {FALLBACK_HOST}:{port} 失败: {e}"))?;
+            Ok((listener, FALLBACK_HOST.to_string()))
+        }
+        Err(error) => Err(format!("监听 {host}:{port} 失败: {error}").into()),
+    }
+}
+
+/// 默认监听地址：双栈通配，同时覆盖 IPv4 与 IPv6。
+const DEFAULT_HOST: &str = "::";
+/// 内核没有 IPv6 时的回退地址。
+const FALLBACK_HOST: &str = "0.0.0.0";
 
 fn data_dir() -> PathBuf {
     std::env::var_os("BILIMUSIC_DATA_DIR")

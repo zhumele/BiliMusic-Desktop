@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "platforms": [
+    "linux-x64-deb"
+  ],
+  "summary": "飞牛 fnOS 应用包修复 IPv6 无法访问，服务改为默认监听 :: 双栈。",
+  "detail": "之前 cmd/main 写死 BILIMUSIC_HOST=0.0.0.0，服务只监听 IPv4，IPv6 客户端连接被拒。现在默认监听 ::（Linux bindv6only=0 下同一个 socket 同时接受 IPv4 与 IPv6），内核禁用 IPv6 时自动回退 0.0.0.0；显式传 BILIMUSIC_HOST 仍按传入值绑定。"
+}
