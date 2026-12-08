@@ -1,3 +1,6 @@
+import {ConfirmRemovalDialog} from '../../shared/ConfirmRemovalDialog'
+import {createPortal} from 'react-dom'
+import {LocateCurrentButton} from '../../shared/LocateCurrentButton'
 import {trackSubtitle, hasSeriesHeading, knownArtist, withoutSeriesPrefix} from '../../domain/sourceTitle'
 import {useQueryClient} from '@tanstack/react-query'
 import {hydrateSourceTitles} from './sourceTitles'
@@ -18,7 +21,7 @@ import {useQueueDrag} from './useQueueDrag'
 
 type QueueViewMemory = {scroll?: number; expanded: Record<string, boolean>}
 type StartDrag = ReturnType<typeof useQueueDrag>['start']
-type QueueListProps = {readonly open: boolean; readonly visible: boolean; readonly sorting: boolean}
+type QueueListProps = {readonly open: boolean; readonly visible: boolean; readonly sorting: boolean; readonly locateHost: HTMLElement | null}
 
 export function QueueList(props: QueueListProps) {
   const source = usePlayerStore(state => state.queueSource)
@@ -26,12 +29,12 @@ export function QueueList(props: QueueListProps) {
   return <QueueListLifetime key={key} {...props} />
 }
 
-function QueueListLifetime({open, visible, sorting}: QueueListProps) {
+function QueueListLifetime({open, visible, sorting, locateHost}: QueueListProps) {
   const memory = useRef<QueueViewMemory>({expanded: {}})
-  return visible ? <QueueListRows open={open} sorting={sorting} memory={memory.current} /> : null
+  return visible ? <QueueListRows open={open} sorting={sorting} locateHost={locateHost} memory={memory.current} /> : null
 }
 
-function QueueListRows({open, sorting, memory}: {readonly open: boolean; readonly sorting: boolean; readonly memory: QueueViewMemory}) {
+function QueueListRows({open, sorting, memory, locateHost}: Omit<QueueListProps, 'visible'> & {readonly memory: QueueViewMemory}) {
   const queue = usePlayerStore(state => state.queue)
   const client = useQueryClient()
   useEffect(() => {
@@ -49,7 +52,8 @@ function QueueListRows({open, sorting, memory}: {readonly open: boolean; readonl
   const startDrag = sorting ? drag.start.bind(drag) : undefined
   const [expanded, setExpanded] = useState(memory.expanded)
   const restore = useRef(memory.scroll)
-  const activeGroup = groups.find(item => item.tracks.some(track => track.id === currentId))
+  const playingIndex = groups.findIndex(item => item.tracks.some(track => track.id === currentId))
+  const activeGroup = groups[playingIndex]
   const activeFolder = activeGroup && activeGroup.tracks.length > 1
   const activeExpanded = activeGroup ? (expanded[activeGroup.key] ?? true) : false
   const rowId = activeFolder && !activeExpanded ? activeGroup.key : activeGroup ? currentId : undefined
@@ -58,7 +62,7 @@ function QueueListRows({open, sorting, memory}: {readonly open: boolean; readonl
     if (!root.current || restore.current === undefined) return
     root.current.scrollTop = restore.current
   }, [])
-  useLocateCurrentRow(root, open && restore.current === undefined, rowId, true)
+  const locateCurrent = useLocateCurrentRow(root, open && restore.current === undefined, rowId, true)
   const setGroupOpen = (key: string, value: boolean) => {
     // eslint-disable-next-line react-hooks/immutability -- memory is shared state owned by QueueListLifetime's ref; mutating it preserves group expansion after the list unmounts.
     memory.expanded = {...memory.expanded, [key]: value}
@@ -75,6 +79,18 @@ function QueueListRows({open, sorting, memory}: {readonly open: boolean; readonl
         memory.scroll = event.currentTarget.scrollTop
       }}
     >
+      {locateHost &&
+        createPortal(
+          <LocateCurrentButton
+            className="inline-action"
+            playingIndex={playingIndex}
+            onLocate={() => {
+              if (activeFolder && !activeExpanded) setGroupOpen(activeGroup.key, true)
+              locateCurrent(currentId)
+            }}
+          />,
+          locateHost
+        )}
       {groups.map((item, index) => {
         const active = item === activeGroup
         return item.tracks.length > 1 ? (
@@ -185,6 +201,7 @@ function QueueActions({
   readonly canDown: boolean
   readonly startDrag?: StartDrag
 }) {
+  const [confirmRemove, setConfirmRemove] = useState(false)
   const move = (direction: -1 | 1) => {
     const state = usePlayerStore.getState()
     if (flat) state.moveInQueue(ids[0], direction)
@@ -210,58 +227,66 @@ function QueueActions({
       </button>
     )
   return (
-    <ActionMenu sheet={isMobile} contextPosition={contextPosition} label={`队列操作：${title}`}>
-      {close => (
-        <>
-          <button
-            onClick={() => {
-              close()
-              onPlay()
-            }}
-          >
-            <Play size={16} />
-            播放
-          </button>
-          <button
-            onClick={() => {
-              close()
-              chooseTrackPlaylist(tracks)
-            }}
-          >
-            <ListMusic size={16} />
-            加入歌单…
-          </button>
-          <button
-            disabled={!canUp}
-            onClick={() => {
-              close()
-              move(-1)
-            }}
-          >
-            <ArrowUp size={16} />
-            上移
-          </button>
-          <button
-            disabled={!canDown}
-            onClick={() => {
-              close()
-              move(1)
-            }}
-          >
-            <ArrowDown size={16} />
-            下移
-          </button>
-          <button
-            onClick={() => {
-              close()
-              usePlayerStore.getState().removeQueueRows(ids)
-            }}
-          >
-            <Trash2 size={16} />
-            {ids.length > 1 ? '移出这一组' : '移出队列'}
-          </button>
-        </>
+    <>
+      <ActionMenu sheet={isMobile} contextPosition={contextPosition} label={`队列操作：${title}`}>
+        {close => (
+          <>
+            <button
+              onClick={() => {
+                close()
+                onPlay()
+              }}
+            >
+              <Play size={16} />
+              播放
+            </button>
+            <button
+              onClick={() => {
+                close()
+                chooseTrackPlaylist(tracks)
+              }}
+            >
+              <ListMusic size={16} />
+              加入歌单…
+            </button>
+            <button
+              disabled={!canUp}
+              onClick={() => {
+                close()
+                move(-1)
+              }}
+            >
+              <ArrowUp size={16} />
+              上移
+            </button>
+            <button
+              disabled={!canDown}
+              onClick={() => {
+                close()
+                move(1)
+              }}
+            >
+              <ArrowDown size={16} />
+              下移
+            </button>
+            <button
+              onClick={() => {
+                close()
+                if (ids.length > 1) setConfirmRemove(true)
+                else usePlayerStore.getState().removeQueueRows(ids)
+              }}
+            >
+              <Trash2 size={16} />
+              {ids.length > 1 ? '移出这一组' : '移出队列'}
+            </button>
+          </>
+        )}
+      </ActionMenu>
+      {confirmRemove && (
+        <ConfirmRemovalDialog title="移出队列分组" confirmLabel="移出这一组" onClose={() => setConfirmRemove(false)} onConfirm={() => usePlayerStore.getState().removeQueueRows(ids)}>
+          从播放队列移出「{title}」及其全部 {ids.length} 首歌曲？
+        </ConfirmRemovalDialog>
       )}
-    </ActionMenu>
+    </>
   )
 }

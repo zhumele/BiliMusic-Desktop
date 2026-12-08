@@ -1,3 +1,4 @@
+import {ConfirmRemovalDialog} from '../../shared/ConfirmRemovalDialog'
 import {VideoDescriptionBody, videoDescriptionBvid} from '../video/VideoDescription'
 import {CollectionDialog} from '../../shared/CollectionDialog'
 import {useOverlayDismiss} from '../../shared/useOverlayDismiss'
@@ -33,6 +34,7 @@ export function TrackActionsHost() {
   const bvid = menu ? videoDescriptionBvid(menu.track.source) : undefined
   const [matching, setMatching] = useState<Track | null>(null)
   const [error, setError] = useState('')
+  const [removal, setRemoval] = useState<{playlistId: string; track: Track}>()
   const element = useRef<HTMLDivElement>(null)
   const menuLayer = useRef<HTMLDivElement>(null)
   const editRequest = useRef(0)
@@ -42,6 +44,7 @@ export function TrackActionsHost() {
       ++editRequest.current
       useTrackActions.setState({menu: null, adding: null})
       setEditing(null)
+      setRemoval(undefined)
       setMatching(null)
       setDescription(null)
     }
@@ -115,15 +118,6 @@ export function TrackActionsHost() {
       if (epoch === accountEpoch()) setError(commandErrorMessage(cause))
     }
   }
-  const remove = async (playlistId: string, track: Track) => {
-    const epoch = accountEpoch()
-    try {
-      await removeTrackFromPlaylist(playlistId, track.id)
-      if (epoch === accountEpoch()) refresh()
-    } catch (cause) {
-      if (epoch === accountEpoch()) setError(commandErrorMessage(cause))
-    }
-  }
   return createPortal(
     <>
       {menu && (
@@ -154,6 +148,19 @@ export function TrackActionsHost() {
             }}
           >
             <small>{menu.track.title}</small>
+            {menu.removeDownload && (
+              <button
+                role="menuitem"
+                className="action-danger"
+                onClick={() => {
+                  closeMenu()
+                  menu.removeDownload?.()
+                }}
+              >
+                <Trash2 size={15} />
+                删除下载
+              </button>
+            )}
             {!menu.playlistId && (
               <button
                 role="menuitem"
@@ -262,8 +269,8 @@ export function TrackActionsHost() {
               <button
                 role="menuitem"
                 onClick={() => {
-                  void remove(menu.playlistId!, menu.track)
-                  useTrackActions.setState({menu: null})
+                  setRemoval({playlistId: menu.playlistId!, track: menu.track})
+                  closeMenu()
                 }}
               >
                 <Trash2 size={15} />
@@ -272,6 +279,19 @@ export function TrackActionsHost() {
             )}
           </div>
         </div>
+      )}
+      {removal && (
+        <ConfirmRemovalDialog
+          title="从当前歌单移除"
+          confirmLabel="移除歌曲"
+          onClose={() => setRemoval(undefined)}
+          onConfirm={async current => {
+            await removeTrackFromPlaylist(removal.playlistId, removal.track.id)
+            if (current()) refresh()
+          }}
+        >
+          从当前歌单移除「{removal.track.displayTitle || removal.track.title}」？歌曲仍会保留在其他歌单和音乐库中。
+        </ConfirmRemovalDialog>
       )}
       <DownloadDialogHost />
       {adding && <PlaylistPicker selection={adding} onClose={() => useTrackActions.setState({adding: null})} />}

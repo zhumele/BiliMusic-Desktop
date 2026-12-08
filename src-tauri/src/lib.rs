@@ -88,11 +88,14 @@ pub fn run() {
         .plugin(tauri_plugin_ohos_player::init())
         .plugin(plugin_runtime::init_ohos_pages());
     #[cfg(not(target_env = "ohos"))]
-    let builder = builder.plugin(tauri_plugin_dialog::init()).plugin(
-        tauri_plugin_opener::Builder::new()
-            .open_js_links_on_click(false)
-            .build(),
-    );
+    let builder = builder
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        );
     let builder = builder.plugin(tauri_plugin_store::Builder::default().build());
 
     let builder = register_commands(builder);
@@ -121,6 +124,7 @@ pub fn run() {
         });
         tauri::async_runtime::block_on(bilibili.set_session_cookie(saved_cookie));
         app.manage(database);
+        app.manage(interface::downloads::ActiveDownloads::default());
         app.manage(interface::recommendation::RecommendationState::new(
             app.handle(),
         ));
@@ -269,6 +273,8 @@ pub fn register_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri
         interface::imported_entries::playlist_import_remove_missing,
         interface::media::bili_creator_catalog,
         interface::commands::collections_list,
+        interface::commands::collection_snapshots,
+        interface::commands::collection_snapshot_save,
         interface::commands::collections_change,
         interface::commands::collections_import_seasons,
         sync::sync_status,
@@ -380,6 +386,9 @@ pub fn register_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri
         interface::commands::lyrics_set_bias,
         interface::downloads::downloads_list,
         interface::downloads::download_remove_many,
+        interface::downloads::download_run,
+        interface::downloads::download_pause,
+        interface::downloads::download_cancel,
         interface::playback::playback_position,
         // 与 upstream `external-desktop-plugins` 默认特性一致：定义侧带 cfg，这里同步门控。
         #[cfg(any(not(feature = "external-desktop-plugins"), test))]
@@ -466,6 +475,8 @@ pub fn register_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
             interface::media::bili_creator_catalog_v2,
             interface::media::bili_creator_catalog,
             interface::commands::collections_list,
+            interface::commands::collection_snapshots,
+            interface::commands::collection_snapshot_save,
             interface::commands::collections_change,
             interface::commands::collections_import_seasons,
             sync::sync_status,
@@ -733,6 +744,9 @@ pub fn register_commands(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
             interface::downloads::downloads_list,
             interface::downloads::download_remove_many,
             interface::downloads::download_track_v2,
+            interface::downloads::download_run,
+            interface::downloads::download_pause,
+            interface::downloads::download_cancel,
             interface::downloads::download_track,
         ])
 }

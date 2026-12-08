@@ -1,3 +1,7 @@
+import {useCollectionCatalog} from '../features/collections/useCollectionCatalog'
+import {ConfirmRemovalDialog} from '../shared/ConfirmRemovalDialog'
+import {LocateCurrentButton} from '../shared/LocateCurrentButton'
+import {useLocateCurrentRow} from '../shared/useLocateCurrentRow'
 import type {CreatorVideoOrder} from '../domain/bilibili'
 import {getCreatorCatalog} from '../services/desktopApi'
 import {CreatorVideoSort, resetCreatorVideoPages} from '../features/collections/CreatorVideoSort'
@@ -37,15 +41,14 @@ import {hydrateSourceTitles} from '../features/player/sourceTitles'
 import {useSeasonCover} from '../shared/useSeasonCover'
 import {useVisibleVideoPages} from '../shared/useVisibleVideoPages'
 import {isVideoSearchInput, type BiliSearchItem} from '../domain/bilibili'
-import {getVideoParts, listPlaylists, listPlaylistTracks, getLinkedFolder, changeLinkedVideo, searchBilibili, commandErrorMessage, reorderPlaylist} from '../services/desktopApi'
+import {listPlaylists, listPlaylistTracks, getLinkedFolder, changeLinkedVideo, searchBilibili, commandErrorMessage, reorderPlaylist} from '../services/desktopApi'
 import type {Playlist} from '../domain/library'
 import type {LinkedFolder} from '../domain/bilibili'
 import {listCollections, type Collection, type CollectionProgress, type Collections} from '../services/collections'
 import {createCollectionResume, isCurrentCollectionResume, resolveCreatorContinuation, resumeCreatorUploads, type CollectionResumeRequest} from '../features/collections/creatorContinuation'
 import {useCollectionProgress, useCollectionResumeRequest} from '../features/collections/useCollectionProgress'
 import {accountEpoch} from '../services/accountScope'
-import {toTrack} from '../services/collectionTrack'
-import {getSeason, parseSeasonReference, seasonTracks, seasonCollection, creatorVideoRow, favoriteVideoTrack} from '../services/mediaSources'
+import {parseSeasonReference, seasonTracks, seasonCollection, creatorVideoRow, favoriteVideoTrack} from '../services/mediaSources'
 import {filterSeasonSection, seasonResumeSelection} from '../domain/seasonSections'
 import {SeasonSections, useSeasonSection} from '../shared/SeasonSections'
 import {hydrateVisibleTracks} from '../features/sync/librarySync'
@@ -368,8 +371,13 @@ export function TrackRows({
   visibilityScope,
   playbackTracks = tracks,
   importedEntries,
-  organizer
+  organizer,
+  listRef,
+  currentRowId,
+  localPlayback
 }: {
+  readonly listRef?: React.Ref<HTMLDivElement>
+  readonly currentRowId?: string
   readonly organizer?: Organizer
   readonly importedEntries?: ImportedEntry[]
   readonly visibilityScope?: VisibilityOrigin
@@ -381,32 +389,41 @@ export function TrackRows({
   readonly onPlayed?: () => void
   readonly onOpen?: (track: Track) => void
   readonly pendingVideo?: string
+  readonly localPlayback?: ReturnType<typeof useOfflinePlayback.getState>
 }) {
   const rules = useVisibilityRules()
   const id = usePlayerStore(s => s.current?.id),
     status = usePlayerStore(s => s.status)
-  const offline = useOfflinePlayback()
+  const systemOffline = useOfflinePlayback()
+  const offline = localPlayback ?? systemOffline
   const origins = new Map(importedEntries?.filter(e => e.trackId).map(e => [e.trackId, e.song]))
+  function playTrack(track: Track) {
+    if (onOpen && !offline.offline) return onOpen(track)
+    const allowed = (entry: Track) => !visibilityScope || !trackHidden(entry, visibilityScope, rules)
+    const chosen = localPlayback ? offlineEntries(track, localPlayback).find(allowed) : track
+    if (!chosen) return
+    const queue = localPlayback
+      ? [
+          ...new Map(
+            playbackTracks
+              .flatMap(row => offlineEntries(row, localPlayback))
+              .filter(allowed)
+              .map(part => [part.id, part])
+          ).values()
+        ]
+      : playbackTracks
+    void usePlayerStore.getState().playFromList(queue, chosen.id, source)
+    onPlayed?.()
+  }
   return (
-    <div className="large-tracks" {...organizer?.listProps}>
+    <div className="large-tracks" ref={listRef} {...organizer?.listProps}>
       {tracks.map((track, index) => {
         const unavailable = offlineUnavailable(track, offline) || (!offline.offline && track.sourceExpired)
         const origin = track.titleOverridden ? undefined : origins.get(track.id)
+        const hidden = visibilityScope && trackHidden(track, visibilityScope, rules)
         return (
-          <div {...organizer?.rowProps(track.id)} data-offline-unavailable={unavailable || undefined} className={`large-track${track.id === id ? ' current' : ''}${visibilityScope && trackHidden(track, visibilityScope, rules) ? ' visibility-hidden' : ''}`} key={track.id}>
-            <button
-              disabled={unavailable || Boolean(visibilityScope && trackHidden(track, visibilityScope, rules))}
-              className="large-track-main"
-              data-focus={`track-${track.id}`}
-              aria-busy={pendingVideo === track.source.bvid || undefined}
-              onClick={() => {
-                if (onOpen && !offline.offline) onOpen(track)
-                else {
-                  void usePlayerStore.getState().playFromList(playbackTracks, track.id, source)
-                  onPlayed?.()
-                }
-              }}
-            >
+          <div {...organizer?.rowProps(track.id)} data-current-row={track.id === currentRowId ? track.id : undefined} data-offline-unavailable={unavailable || undefined} className={`large-track${track.id === id ? ' current' : ''}${hidden ? ' visibility-hidden' : ''}`} key={track.id}>
+            <button disabled={unavailable || Boolean(hidden)} className="large-track-main" data-focus={`track-${track.id}`} aria-busy={pendingVideo === track.source.bvid || undefined} onClick={() => playTrack(track)}>
               <span className="large-track-number">{track.id === id && status === 'playing' ? <span className="large-playing-mark">ııı</span> : index + 1}</span>
               <TrackRowArt track={track} cover={origin?.coverUrl || track.coverUrl} videoEntry={Boolean(onOpen) && !offline.offline} />
               <span className="large-track-copy">
@@ -458,8 +475,7 @@ export function LargePlaylist({
     [completion, setCompletion] = useState(false),
     [matching, setMatching] = useState(false)
   const [replaceTrack, setReplaceTrack] = useState<Track>()
-  const [removing, setRemoving] = useState<Track>(),
-    [removeBusy, setRemoveBusy] = useState(false)
+  const [removing, setRemoving] = useState<Track>()
   const opener = useVideoEntry(navigate, playlist.id)
   const linkedItem = (track: Track): Collection => ({
     bvid: track.source.bvid,
@@ -469,23 +485,6 @@ export function LargePlaylist({
     uploaderName: track.source.uploaderName || ''
   })
   const openLinkedVideo = (track: Track) => navigate({kind: 'collection', item: linkedItem(track)})
-  const removeLinked = async () => {
-    if (!linked || !removing || removeBusy) return
-    const epoch = accountEpoch()
-    setRemoveBusy(true)
-    setOpenerError(undefined)
-    try {
-      const folder = await changeLinkedVideo(linked, removing.source.bvid, false)
-      if (epoch !== accountEpoch()) return
-      client.setQueryData(linkedFolderKey(linked), folder)
-      void client.invalidateQueries({queryKey: accountQueryKey('playlists')})
-      setRemoving(undefined)
-    } catch (cause) {
-      if (epoch === accountEpoch()) setOpenerError(cause)
-    } finally {
-      setRemoveBusy(false)
-    }
-  }
   const query = useQuery<Track[] | LinkedFolder | null>({queryKey: linked ? linkedFolderKey(linked) : accountQueryKey('library', playlist.id), queryFn: () => (linked ? getLinkedFolder(linked) : listPlaylistTracks(playlist.id))})
   const [filter, setFilter] = useFilter(filterState),
     [openerError, setOpenerError] = useState<unknown>()
@@ -545,6 +544,12 @@ export function LargePlaylist({
   }, [playlist.id])
   const source = playlistContext(playlist.name, Boolean(linked))
   const selection = useTrackSelection(tracks)
+  const current = usePlayerStore(state => state.current)
+  const playingIndex = tracks.findIndex(track => (linked ? current?.source.provider === 'bilibili' && track.source.bvid === current.source.bvid : track.id === current?.id))
+  const currentRowId = tracks[playingIndex]?.id
+  const list = useRef<HTMLDivElement>(null)
+  const locateCurrent = useLocateCurrentRow(list, false, currentRowId)
+
   const [addingSelected, setAddingSelected] = useState<Track[]>([])
   const replaced = (snapshot: ImportedEntriesSnapshot) => {
     const epoch = accountEpoch(),
@@ -563,7 +568,7 @@ export function LargePlaylist({
   }
   return (
     <>
-      <header className="large-page-heading">
+      <header className="large-page-heading large-playlist-heading">
         <div>
           <h1>
             {playlist.name}
@@ -574,6 +579,7 @@ export function LargePlaylist({
           </p>
         </div>
         <div className="large-toolbar">
+          {!selection.selecting && !organizer.editing && <LocateCurrentButton playingIndex={playingIndex} onLocate={locateCurrent} />}
           {editable && organizer.controls}
           <ListSort entity={entity} customOrder={editable} disabled={organizer.editing} />
           {!selection.selecting && (
@@ -669,13 +675,8 @@ export function LargePlaylist({
               client.setQueryData(linkedFolderKey(linked), folder)
               void client.invalidateQueries({queryKey: accountQueryKey('playlists')})
             }}
-            confirmDialog={(body, close) => (
-              <LargeDialog title="从 B 站收藏夹移除" onClose={close}>
-                {body}
-              </LargeDialog>
-            )}
           />
-          <div className="large-tracks">
+          <div className="large-tracks large-linked-tracks" data-track-selecting={selection.selected.length > 0 || undefined}>
             {tracks.map(track => (
               <div className="large-track" key={track.id} data-offline-unavailable={offlineUnavailable(track, offline) || undefined}>
                 <button type="button" className="large-track-main" role="checkbox" data-focus={`track-${track.id}`} aria-checked={selection.ids.has(track.id)} onClick={() => selection.toggle(track.id)}>
@@ -696,6 +697,8 @@ export function LargePlaylist({
       ) : (
         <TrackRows
           tracks={organizer.order(tracks, track => track.id)}
+          listRef={list}
+          currentRowId={currentRowId}
           playbackTracks={tracks}
           organizer={organizer}
           source={source}
@@ -721,24 +724,20 @@ export function LargePlaylist({
           onOpen={linked ? track => void opener.open(linkedItem(track), {row: track, queue: tracks, source, applyOverrides: resolved => applyLinkedTrackOverrides(resolved, byVideo.get(track.source.bvid))}) : undefined}
         />
       )}
-      {removing && (
-        <LargeDialog
+      {removing && linked && (
+        <ConfirmRemovalDialog
           title="从 B 站收藏夹移除"
-          onClose={() => {
-            if (!removeBusy) setRemoving(undefined)
+          confirmLabel="移除视频"
+          onClose={() => setRemoving(undefined)}
+          onConfirm={async current => {
+            const folder = await changeLinkedVideo(linked, removing.source.bvid, false)
+            if (!current()) return
+            client.setQueryData(linkedFolderKey(linked), folder)
+            void client.invalidateQueries({queryKey: accountQueryKey('playlists')})
           }}
         >
-          <p>从 B 站收藏夹移除「{removing.title}」及其全部分 P？</p>
-          <Failure error={openerError} />
-          <div className="large-options">
-            <button type="button" disabled={removeBusy} onClick={() => setRemoving(undefined)}>
-              取消
-            </button>
-            <button type="button" className="action-danger" disabled={removeBusy} onClick={() => void removeLinked()}>
-              确认移除
-            </button>
-          </div>
-        </LargeDialog>
+          移除「{removing.title}」及其全部分 P？该视频也会从对应的 B 站收藏夹移除。
+        </ConfirmRemovalDialog>
       )}
       {!query.isPending && !tracks.length && (!linked || refreshedAt) && <Empty>{filter ? '没有匹配的歌曲' : '这个歌单还没有歌曲'}</Empty>}
       {addingSelected.length > 0 && (
@@ -834,35 +833,27 @@ export function LargeCollection({
   const season = parseSeasonReference(item.bvid),
     [filter, setFilter] = useFilter(filterState)
   const opener = useVideoEntry(navigate, item.bvid)
-  const query = useQuery({
-    queryKey: accountQueryKey('large-collection', item.bvid),
-    queryFn: async () => {
-      if (season) {
-        const data = await getSeason(season.mid, season.seasonId)
-        return {tracks: seasonTracks(data), videoCount: data.tracks.length + data.unavailable, sections: data.sections, access: undefined, season: undefined, title: data.summary.title, uploaderName: data.summary.uploaderName}
-      }
-      const detail = await getVideoParts(item.bvid)
-      return {tracks: detail.parts.map(p => toTrack(detail, p)), sections: undefined, access: detail.access, season: detail.season, title: detail.title, uploaderName: detail.uploaderName}
-    }
-  })
+  const {detail, offline, fallback, error, loading, refresh} = useCollectionCatalog(item)
+  const sections = detail?.catalog?.sections
   const {byPart} = useLinkedMatchedCovers(season ? [] : [item.bvid])
-  const collectionTracks = (query.data?.tracks ?? []).map(track => applyLinkedTrackOverrides(track, byPart.get(track.id)))
+  const catalogTracks = detail?.catalog ? seasonTracks(detail.catalog) : (detail?.tracks ?? [])
+  const catalogCount = detail?.catalog ? detail.catalog.tracks.length + detail.unavailable : new Set(catalogTracks.map(track => track.source.bvid)).size
+  const collectionTracks = catalogTracks.map(track => applyLinkedTrackOverrides(track, byPart.get(track.id)))
   const progress = useCollectionProgress(item.bvid, !parentRef)
-  const offline = useOfflinePlayback()
   const rules = useVisibilityRules(),
     [shown, setShown] = useState(false)
-  const scope = useManagedVisibilityScope(season ? item.bvid : videoScope(item.bvid), query.data?.tracks ?? [], parentRef)
+  const scope = useManagedVisibilityScope(season ? item.bvid : videoScope(item.bvid), catalogTracks, parentRef)
   const queueScope = scope && parentRef?.startsWith('season:') ? parentRef : scope
   const isHidden = (track: Track) => Boolean(queueScope && trackHidden(track, queueScope, rules))
   const sorting = useListSort(`collection:${item.bvid}`)
-  const [selectedSection, setSelectedSection] = useSeasonSection(item.bvid, query.data?.sections)
-  const ordered = sortTracks(filterSeasonSection(collectionTracks, query.data?.sections, selectedSection), sorting.rule, sorting.dates, sorting.playCounts)
+  const [selectedSection, setSelectedSection] = useSeasonSection(item.bvid, sections)
+  const ordered = sortTracks(filterSeasonSection(collectionTracks, sections, selectedSection), sorting.rule, sorting.dates, sorting.playCounts)
   const tracks = ordered.filter(t => (shown || !isHidden(t)) && matchesTrackSearch(t, filter))
   const resumeTracks = sortTracks(collectionTracks, sorting.rule, sorting.dates, sorting.playCounts)
   const canPlay = (track: Track) => !isHidden(track) && offlineEntries(track, offline).some(part => !isHidden(part))
   const checkpoint = parentRef ? undefined : progress.data
   const canResume = checkpoint && resumeTracks.some(canPlay) && resumeTracks.some(t => t.source.bvid === checkpoint.bvid && (t.source.cid === checkpoint.cid || t.resolveParts))
-  const source = {...collectionContext(query.data?.title || item.title, item.bvid, Boolean(season), query.data?.tracks.length || 0), ...(parentRef && {collectionRef: parentRef}), visibilityManaged: Boolean(queueScope)}
+  const source = {...collectionContext(detail?.title || item.title, item.bvid, Boolean(season), catalogTracks.length || 0), ...(parentRef && {collectionRef: parentRef}), visibilityManaged: Boolean(queueScope)}
   const [playError, setPlayError] = useState('')
   const playVersion = useRef(0)
   useLayoutEffect(() => {
@@ -884,14 +875,14 @@ export function LargeCollection({
       }
       if (!current()) return
       const latestRules = useContentVisibility.getState().rules
-      const latestOffline = useOfflinePlayback.getState()
+      const latestOffline = fallback ? offline : useOfflinePlayback.getState()
       const prepared = await prepareListPlayback(resume ? resumeTracks : tracks, resume, resolveSeasonEntry, current, track => !queueScope || !trackHidden(track, queueScope, latestRules), latestOffline.offline ? track => offlineEntries(track, latestOffline) : undefined)
       if (!current()) return
       if (!prepared) {
         setPlayError('没有可继续播放的内容。')
         return
       }
-      const selection = resume ? seasonResumeSelection(prepared.queue, prepared.sourceTrackId ?? prepared.trackId, query.data?.sections, selectedSection) : {tracks: prepared.queue, sectionId: selectedSection}
+      const selection = resume ? seasonResumeSelection(prepared.queue, prepared.sourceTrackId ?? prepared.trackId, sections, selectedSection) : {tracks: prepared.queue, sectionId: selectedSection}
       if (resume) {
         setSelectedSection(selection.sectionId)
         setFilter('')
@@ -901,16 +892,16 @@ export function LargeCollection({
       if (current()) setPlayError(commandErrorMessage(error))
     }
   }
-  useCollectionResumeRequest(resumeRequest, query.isSuccess, play)
-  const parentSeason = query.data?.season
+  useCollectionResumeRequest(resumeRequest, Boolean(detail && !loading), play)
+  const parentSeason = detail?.season
   return (
     <>
       <header className="large-page-heading">
         <div>
-          <h1>{query.data?.title || item.title || '合集'}</h1>
-          <VideoAccessBadge access={query.data?.access} />
+          <h1>{detail?.title || item.title || '合集'}</h1>
+          <VideoAccessBadge access={detail?.access} />
           <p>
-            {query.data?.uploaderName || item.uploaderName} · {(season ? query.data?.videoCount : query.data?.tracks.length) ?? 0} {season ? '集' : 'P'}
+            {detail?.uploaderName || item.uploaderName} · {season ? catalogCount : catalogTracks.length} {season ? '集' : 'P'}
           </p>
         </div>
         <div className="large-toolbar">
@@ -932,11 +923,21 @@ export function LargeCollection({
           查看所属合集
         </button>
       )}
-      <SeasonSections sections={query.data?.sections} selected={selectedSection} onChange={setSelectedSection} />
-      {scope && <VisibilityControls scope={scope} rules={rules} shown={shown} onShow={setShown} tracks={query.data?.tracks || []} />}
+      <SeasonSections sections={sections} selected={selectedSection} onChange={setSelectedSection} />
+      {scope && <VisibilityControls scope={scope} rules={rules} shown={shown} onShow={setShown} tracks={catalogTracks} />}
       <ListFilter value={filter} onChange={setFilter} />
-      <Failure error={query.error || opener.error || (playError ? new Error(playError) : null)} retry={query.error ? () => void query.refetch() : undefined} />
-      {query.isPending ? (
+      <Failure error={opener.error || (playError ? new Error(playError) : null)} />
+      {fallback && !loading && (
+        <p className="large-muted" role="status">
+          {catalogTracks.length ? '正在显示本地缓存目录' : '离线模式下暂无此合集的本地缓存目录'}
+          {error && (
+            <button className="large-text-button" onClick={refresh}>
+              重试
+            </button>
+          )}
+        </p>
+      )}
+      {loading ? (
         <p className="large-muted" role="status">
           正在读取内容…
         </p>
@@ -948,8 +949,9 @@ export function LargeCollection({
           source={source}
           onMore={track => onMore(track, scope)}
           pendingVideo={opener.pending}
+          localPlayback={fallback ? offline : undefined}
           onOpen={
-            season
+            season && !fallback
               ? track =>
                   void opener.open(
                     {bvid: track.source.bvid, title: track.videoTitle || track.title, coverUrl: track.coverUrl || '', uploaderName: item.uploaderName, folderId: ''},
@@ -1179,7 +1181,7 @@ export function LargeCreator({route, navigate, replace}: {readonly route: Extrac
           {selection.selecting ? (
             <BatchTrackActions selection={selection} total={tracks.length} onChoosePlaylist={setAddingSelected} />
           ) : (
-            <div className="large-toolbar large-creator-list-actions" role="group" aria-label="投稿列表操作">
+            <div className="large-toolbar large-creator-list-actions inline-action-group" role="group" aria-label="投稿列表操作">
               <CreatorVideoSort
                 order={order}
                 onChange={sort => {
@@ -1187,9 +1189,9 @@ export function LargeCreator({route, navigate, replace}: {readonly route: Extrac
                   replace({...route, order: sort})
                 }}
               />
-              <button type="button" data-focus="creator-multiselect" disabled={!tracks.length} onClick={selection.enter}>
-                <ListChecks size={20} />
-                多选
+              <button type="button" className="ui-btn ui-btn-ghost inline-action" data-focus="creator-multiselect" disabled={!tracks.length} onClick={selection.enter}>
+                <ListChecks />
+                <span>多选</span>
               </button>
             </div>
           )}

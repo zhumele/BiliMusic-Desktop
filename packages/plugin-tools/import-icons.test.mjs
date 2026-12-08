@@ -56,11 +56,29 @@ test('CLI imports SVG and Iconify aliases, including explicit and automatic fill
   assert.ok(first.icons.star.filled)
 
   await writeFile(join(dir, 'icons.json'), JSON.stringify({prefix: 'test', width: 24, height: 24, icons: {original: {body: '<rect width="4" height="8"/>'}}, aliases: {flipped: {parent: 'original', hFlip: true}}}))
-  await writeFile(join(dir, 'iconify-map.json'), JSON.stringify({play: 'test:flipped'}))
+  await writeFile(join(dir, 'iconify-map.json'), JSON.stringify({play: 'test:flipped', 'locate-fixed': 'test:original'}))
   await runCli(['import-icons', '--from', 'iconify', 'icons.json', '--map', 'iconify-map.json', '--output', 'iconify-theme.json'], dir)
   const second = JSON.parse(await readFile(join(dir, 'iconify-theme.json'), 'utf8'))
   assert.equal(second.icons.play.viewBox, '0 0 24 24')
   assert.match(second.icons.play.paths[0].d, /^M24 0/)
+  assert.ok(second.icons['locate-fixed'].paths.length)
   await writeFile(join(dir, 'iconify-map.json'), JSON.stringify({play: 'missing'}))
   await assert.rejects(runCli(['import-icons', '--from', 'iconify', 'icons.json', '--map', 'iconify-map.json', '--output', 'iconify-theme.json'], dir), /Missing or ambiguous/)
+})
+
+test('imports colored Iconify-style SVG paint, including mixed geometry and channel opacity', () => {
+  const shape = parseSvg(`<svg viewBox="0 0 24 24" fill="#EC407A">
+    <path d="M2 2H10V10Z" opacity=".8" stroke="#006699" stroke-width="2.25" stroke-opacity=".5" fill-rule="evenodd"/>
+    <circle cx="14" cy="12" r="4" style="fill:#7cf8"/>
+    <g fill="none" stroke="#00897B"><path d="M4 20h16" stroke-width="1.5"/></g>
+  </svg>`)
+  assert.deepEqual(shape.paths.slice(0, 2), [
+    {d: 'M2 2H10V10Z', fill: '#ec407a', fillRule: 'evenodd', opacity: .8},
+    {d: 'M2 2H10V10Z', fill: 'none', stroke: '#006699', strokeWidth: 2.25, opacity: .4}
+  ])
+  assert.equal(shape.paths[2].fill, '#77ccff88')
+  assert.deepEqual(shape.paths[3], {d: 'M4 20h16', fill: 'none', stroke: '#00897b', strokeWidth: 1.5})
+  for (const paint of ['url(#gradient)', 'var(--color)', 'rgb(1,2,3)']) {
+    assert.throws(() => parseSvg(`<svg><path fill="${paint}" d="M0 0h1v1Z"/></svg>`), /Unsupported SVG paint/)
+  }
 })

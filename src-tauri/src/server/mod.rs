@@ -109,6 +109,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         app.handle(),
     ));
     app.manage(crate::sync::SyncState::default());
+    // upstream 0.5.3 新增：下载任务运行态（download_run/download_pause/download_cancel）。
+    app.manage(crate::interface::downloads::ActiveDownloads::default());
 
     eprintln!("[server] creating mock webview window");
     let builder = tauri::WebviewWindowBuilder::new(&app, "main", Default::default());

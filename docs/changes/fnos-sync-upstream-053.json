@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "platforms": [
+    "linux-x64-deb"
+  ],
+  "summary": "飞牛 fnOS 应用包同步上游 0.5.3，补齐合集快照与下载控制命令的服务端支持。",
+  "detail": "上游 0.5.1 → 0.5.3 新增 collection_snapshots、collection_snapshot_save、download_run、download_pause、download_cancel 与 ActiveDownloads 托管状态。fnOS 包以 Web 服务方式运行同一套 Rust 命令，本次同步这些命令，并把 @tauri-apps/plugin-notification 换成浏览器替身：飞牛页面在非安全上下文打开，系统通知不可用，界面显示「当前平台暂不支持应用通知」。"
+}

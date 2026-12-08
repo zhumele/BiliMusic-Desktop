@@ -113,7 +113,8 @@ export default defineConfig(({mode}) => {
             '@tauri-apps/api/event': shim('event.ts'),
             '@tauri-apps/api/window': shim('window.ts'),
             '@tauri-apps/plugin-store': shim('store.ts'),
-            '@tauri-apps/plugin-dialog': shim('dialog.ts')
+            '@tauri-apps/plugin-dialog': shim('dialog.ts'),
+            '@tauri-apps/plugin-notification': shim('notification.ts')
           }
         : {}
     },
